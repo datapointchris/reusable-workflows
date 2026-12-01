@@ -240,6 +240,7 @@ jobs:
       # `go install <module>@latest` resolves through the proxy. Until the proxy
       # has fetched the new tag, `go install` installs the previous version and
       # exits 0. The proxy spells each capital letter as `!` and its lowercase.
+      # It caches a miss for up to 30 minutes after a tag, so a 404 is asked again.
       - name: Prime the module proxy
         env:
           VERSION: v${{ needs.semver.outputs.version }}
@@ -247,10 +248,13 @@ jobs:
           escape() { printf '%s' "$1" | sed 's/[A-Z]/!&/g' | tr '[:upper:]' '[:lower:]'; }
           module=$(awk '/^module /{print $2; exit}' go.mod)
           url="https://proxy.golang.org/$(escape "$module")/@v/$(escape "$VERSION").info"
-          curl -fsS "$url" || {
-            echo "::error::proxy.golang.org did not serve ${module} ${VERSION} from ${url}"
-            exit 1
-          }
+          for wait in 0 30 60 120 240 480 900; do
+            sleep "$wait"
+            curl -fsS "$url" && exit 0
+            echo "::warning::proxy.golang.org has not served ${module} ${VERSION} yet, and it caches a miss for up to 30 minutes after a tag"
+          done
+          echo "::error::proxy.golang.org did not serve ${module} ${VERSION} from ${url} within 30 minutes"
+          exit 1
 
   goreleaser:
     needs: semver
