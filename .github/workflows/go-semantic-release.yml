@@ -44,6 +44,13 @@ on:
           snapshot of the pushed commit and upload nothing.
         type: boolean
         default: false
+      node-version-file:
+        description: >-
+          A file naming a Node version, such as web/.nvmrc, relative to the
+          repository root. goreleaser's job sets up that Node first, so its
+          before hooks can build a web page that the binary embeds.
+        type: string
+        default: ''
     outputs:
       version:
         description: >-
@@ -280,6 +287,13 @@ jobs:
           go-version-file: ${{ inputs.directory }}/go.mod
           cache: ${{ runner.environment == 'github-hosted' && hashFiles(format('{0}/go.sum', inputs.directory)) != '' }}
           cache-dependency-path: ${{ inputs.directory }}/go.sum
+
+      # A binary that embeds a web page builds the page in goreleaser's before
+      # hooks, and those hooks need Node.
+      - if: inputs.node-version-file != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ${{ inputs.node-version-file }}
 
       - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
         with:

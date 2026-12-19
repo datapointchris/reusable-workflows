@@ -80,6 +80,7 @@ none. The first `fix:` or `feat:` to reach main cuts one.
 | Why did a re-run of a half-finished upload pass | `python-publish.yml`'s `check-url` | the files the index already holds |
 | What version does this Go module, or tag-only repository, get next | `go-semantic-release.yml` | the caller's `.semrelrc`, when there is one |
 | Where are this release's binaries | `goreleaser: true` | `.goreleaser.yaml` in `directory` |
+| How does a binary embed a web page built at release | `node-version-file: web/.nvmrc` | the before hooks in `.goreleaser.yaml` |
 | Why does `go install <module>@latest` install the last version | `prime-module-proxy: true` | `go.mod` at the repository root |
 | Why does a `fix:` on a 0.x project cut 1.0.0 | `allow-initial-development-versions: true` | the commits since the last release |
 | What would this run cut, without cutting it | `noop: true` for Python, `dry: true` for Go | the same commits and configuration |
@@ -228,6 +229,9 @@ landing mid-run is never released without passing the caller's gate.
   and this workflow cuts the root's `vX.Y.Z`.
 - `allow-initial-development-versions` keeps a 0.x version on 0.x. Without it,
   the next `fix:` or `feat:` cuts 1.0.0.
+- `node-version-file` sets up Node in goreleaser's job, at the version the
+  named file gives. `.goreleaser.yaml`'s `before` hooks can then build a web
+  page for the binary to embed. Left empty, the job sets up no Node.
 
 The runner must be Linux x64. The semantic-release binary is downloaded for
 linux/amd64.
