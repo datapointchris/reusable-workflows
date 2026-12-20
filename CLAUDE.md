@@ -10,9 +10,9 @@ README says what each one does and what a caller writes.
   `go-semantic-release.yml` are the product. Each carries its inputs and
   outputs under `on.workflow_call`.
 - `.github/workflows/fixtures.yml` runs both release workflows against
-  `tests/fixtures/`. On a branch it also runs both `finish` steps against
-  GitHub itself, through `tests/finish-release-against-github.sh`, on scratch
-  tags it deletes.
+  `tests/fixtures/`, and the Go one's `stage: build`. On a branch it also runs
+  both `finish` steps and the staged `upload` step against GitHub itself,
+  through `tests/finish-release-against-github.sh`, on scratch tags it deletes.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
   step id. They run against scratch repositories, a bare repository standing
   in for `origin`, `tests/github-api-stub.py`, and a local pypiserver at the
@@ -58,6 +58,9 @@ a commit whose workflow files differ from the branch's. Otherwise a Go run
 releases its own commit, so a watcher of that commit finds it in a version.
 
 A new step that pushes, tags or creates a release takes the same condition.
+Under `stage: publish`, the upload reads the `released` step's version, and
+`released` skips where `tip` sets `superseded`. `stage: version` and
+`stage: build` write nothing to the remote, so neither runs `tip`.
 
 A re-run finishing its own tag is not superseded. The step works that out from
 where the tags sit, never from `GITHUB_RUN_ATTEMPT`. A re-run after a failed
@@ -86,8 +89,11 @@ written once, where it is pinned:
   semantic-release" step, which downloads it by URL and checks it against the
   `SHA256` beside it. Its four plugins are pinned by `name@version` in
   `custom-arguments`.
-- goreleaser by the `version:` on `go-semantic-release.yml`'s
-  goreleaser-action step.
+- goreleaser by the `version:` on `go-semantic-release.yml`'s two
+  goreleaser-action steps, in the `goreleaser` and `build` jobs. The build job
+  holds only `contents: read`, so it cannot share the goreleaser job, and the
+  two steps move together. The `files` step lists the upload types of that
+  goreleaser release, so a goreleaser bump checks them again.
 - uv by the `VERSION` of the "Download uv" step, which checks each Linux
   build against its sha256. Both Python workflows carry the same download
   step, and the two move together.

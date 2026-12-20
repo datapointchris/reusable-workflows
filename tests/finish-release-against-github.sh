@@ -101,3 +101,19 @@ gh api --method PATCH "${api}/releases/${id}" -f name="$go_tag" -f tag_name="$go
   -F draft=false -F prerelease=false -f body="Scratch release notes." >/dev/null
 gh api --method PATCH "${api}/releases/${id}" -F draft=false -f name="$go_tag" >/dev/null
 expect "the Latest release after goreleaser's edits" "$(latest)" "$latest_before"
+
+# A staged release uploads what stage build kept, here fixtures.yml's
+# staged-build. A second upload finds every file there and sends none.
+asset_names() {
+  gh api "${api}/releases/tags/$1" --jq '[.assets[].name] | sort | join(" ")'
+}
+kept=$(cut -f1 "${GORELEASER_DIST}/release-assets.tsv" | sort | paste -sd ' ')
+go_upload=$(step_script go-semantic-release.yml semver upload)
+VERSION=${go_tag#v} DIST=$GORELEASER_DIST run_step "$go_upload" "$work/go-upload-output"
+expect "the release's assets after the upload" "$(asset_names "$go_tag")" "$kept"
+VERSION=${go_tag#v} DIST=$GORELEASER_DIST run_step "$go_upload" "$work/go-upload-again-output"
+expect "the release's assets after a second upload" "$(asset_names "$go_tag")" "$kept"
+
+GORELEASER=true run_step "$go_finish" "$work/go-built-output"
+expect "a goreleaser caller's output, once the release has its binaries" \
+  "$(cat "$work/go-built-output")" ""

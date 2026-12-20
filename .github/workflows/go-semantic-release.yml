@@ -51,6 +51,23 @@ on:
           before hooks can build a web page that the binary embeds.
         type: string
         default: ''
+      stage:
+        description: >-
+          The part of the release this call runs. Left empty, it runs the
+          whole release after the caller's gate. `version` works out the
+          version and publishes nothing. `build` builds that version with
+          goreleaser, publishes nothing, and keeps the files the release takes
+          as an artifact. `publish` cuts the tag and the GitHub release,
+          uploads what `build` kept, and primes the module proxy. A caller
+          runs version and build beside its gate, and publish after it.
+        type: string
+        default: ''
+      version:
+        description: >-
+          The version that `stage: version` returned, with no leading v.
+          `build` builds it, and `publish` refuses to cut any other.
+        type: string
+        default: ''
     outputs:
       version:
         description: >-
@@ -59,17 +76,39 @@ on:
           run's commit and changed a workflow file since. Under dry, the version that would have been cut. On a
           re-run that created the GitHub release for the tag a
           failed attempt pushed, that tag's version. Under goreleaser, also
-          on a re-run that found that release with no binaries.
+          on a re-run that found that release with no binaries. Under
+          `stage: version`, the version this commit would cut, or a release
+          tag's already on it. Under `stage: publish`, the version of the
+          release on this commit, cut now or by an earlier attempt. Under
+          `stage: build`, empty.
         value: ${{ jobs.semver.outputs.version }}
+      artifact:
+        description: >-
+          Under `stage: build`, the artifact holding the files the release
+          takes, with release-assets.tsv naming each one's asset.
+        value: ${{ jobs.build.outputs.artifact }}
 
 jobs:
+  # Every stage but build runs here, so semantic-release and its plugins are
+  # pinned once.
   semver:
+    if: inputs.stage != 'build'
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     permissions:
       contents: write
     outputs:
-      version: ${{ steps.semrel.outputs.version || steps.finish.outputs.version }}
+      version: ${{ steps.released.outputs.version || steps.semrel.outputs.version || steps.finish.outputs.version || steps.tagged.outputs.version }}
     steps:
+      # A stage this workflow lacks would skip every job, and the caller's run
+      # would go green having released nothing.
+      - name: Refuse a stage this workflow lacks, and a publish with no version
+        if: ${{ !contains(fromJSON('["", "version", "publish"]'), inputs.stage) || (inputs.stage == 'publish' && inputs.version == '') }}
+        env:
+          STAGE: ${{ inputs.stage }}
+        run: |
+          echo "::error::stage is '${STAGE}'. It takes version, build or publish, and publish needs the version that stage version returned."
+          exit 1
+
       # go-semantic-release cuts the root's vX.Y.Z tag. A module in a
       # subdirectory resolves only from a <dir>/vX.Y.Z tag, so the proxy can
       # never serve it at the version cut.
@@ -115,9 +154,11 @@ jobs:
       # attempt, and no newer run creates that release, so it goes on. The tags
       # say so where the run attempt cannot: a re-run after a failed gate is
       # attempt 2.
+      #
+      # `stage: version` writes nothing, so publish runs this check instead.
       - name: Leave the release to a newer push where a workflow changed since
         id: tip
-        if: ${{ !inputs.dry }}
+        if: ${{ !inputs.dry && inputs.stage != 'version' }}
         run: |
           tip=$(git ls-remote origin "$GITHUB_REF")
           tip=${tip%%[[:space:]]*}
@@ -157,7 +198,7 @@ jobs:
             --ci-condition github@1.11.0
             --changelog-generator default@1.15.0
           allow-initial-development-versions: ${{ inputs.allow-initial-development-versions }}
-          dry: ${{ inputs.dry }}
+          dry: ${{ inputs.dry || inputs.stage == 'version' }}
 
       # provider-github creates the tag, then the release. When creating the
       # release fails, a re-run finds the tag at this run's commit.
@@ -179,7 +220,7 @@ jobs:
       # goreleaser builds it again.
       - name: Finish the release a failed attempt left without one or its binaries
         id: finish
-        if: ${{ !inputs.dry && steps.tip.outputs.superseded != 'true' && steps.semrel.outputs.version == '' }}
+        if: ${{ !inputs.dry && inputs.stage != 'version' && steps.tip.outputs.superseded != 'true' && steps.semrel.outputs.version == '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER: ${{ inputs.goreleaser }}
@@ -231,11 +272,89 @@ jobs:
           echo "::notice::created the release for ${tag}, which an earlier attempt pushed"
           echo "version=${tag#v}" >>"$GITHUB_OUTPUT"
 
+      # A re-run or a dispatch on a released commit finds no change since its
+      # tag, so semantic-release returns no version. That tag's version is then
+      # the one to build, and publish finishes whatever its release lacks.
+      - name: Read the version of a release tag already on this commit
+        id: tagged
+        if: ${{ inputs.stage == 'version' && steps.semrel.outputs.version == '' }}
+        run: |
+          tag=$(git tag --points-at "$GITHUB_SHA" --list 'v*' |
+            awk '/^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/' |
+            sort -V | tail -n 1)
+          [ -n "$tag" ] || exit 0
+          echo "::notice::${tag} is already on ${GITHUB_SHA}, so this run builds that version"
+          echo "version=${tag#v}" >>"$GITHUB_OUTPUT"
+
+      # The files stage build kept carry the version it was handed, so a release
+      # under any other version would ship binaries naming the wrong one. The
+      # version is read wherever it was cut: by semantic-release now, by the
+      # finish step, or by an earlier attempt whose tag the checkout holds.
+      - name: Check this run released the version stage build built
+        id: released
+        if: ${{ inputs.stage == 'publish' && steps.tip.outputs.superseded != 'true' }}
+        env:
+          BUILT: ${{ inputs.version }}
+          CUT: ${{ steps.semrel.outputs.version || steps.finish.outputs.version }}
+          DRY: ${{ inputs.dry }}
+        run: |
+          version=$CUT
+          if [ -z "$version" ]; then
+            tag=$(git tag --points-at "$GITHUB_SHA" --list 'v*' |
+              awk '/^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/' |
+              sort -V | tail -n 1)
+            version=${tag#v}
+          fi
+          if [ -z "$version" ]; then
+            [ "$DRY" = true ] && exit 0
+            echo "::error::stage version found v${BUILT} to release, and this run released no version"
+            exit 1
+          fi
+          if [ "$version" != "$BUILT" ]; then
+            echo "::error::this run released v${version}, and stage build built v${BUILT}"
+            exit 1
+          fi
+          echo "version=${version}" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v8
+        if: ${{ inputs.stage == 'publish' && inputs.goreleaser && !inputs.dry && steps.released.outputs.version != '' }}
+        with:
+          name: goreleaser-dist
+          path: ${{ runner.temp }}/goreleaser-dist
+
+      # Runs on every publish of a released commit, so re-running it finishes an
+      # upload that stopped partway. A name the release already holds is kept,
+      # because that file's checksum is the one the release already lists.
+      - name: Upload the files stage build kept to the release
+        id: upload
+        if: ${{ inputs.stage == 'publish' && inputs.goreleaser && !inputs.dry && steps.released.outputs.version != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.released.outputs.version }}
+          DIST: ${{ runner.temp }}/goreleaser-dist
+        run: |
+          release=$(mktemp)
+          curl -fsS --retry 5 --retry-delay 20 -o "$release" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/v${VERSION}"
+          upload_url=$(jq -r '.upload_url | sub("\\{.*$"; "")' "$release")
+          while IFS=$'\t' read -r name path; do
+            if jq -e --arg name "$name" 'any(.assets[]; .name == $name)' "$release" >/dev/null; then
+              echo "::notice::the release for v${VERSION} already holds ${name}"
+              continue
+            fi
+            curl -fsS --retry 5 --retry-delay 20 -o /dev/null \
+              -H "Authorization: Bearer ${GH_TOKEN}" -H 'Content-Type: application/octet-stream' \
+              --data-binary "@${DIST}/${path}" \
+              "${upload_url}?name=$(jq -rn --arg name "$name" '$name | @uri')"
+            echo "uploaded ${name}"
+          done <"${DIST}/release-assets.tsv"
+
   # module-proxy is its own job, so a failed fetch leaves goreleaser running.
   # The run still goes red, and re-running the failed job retries the fetch.
   module-proxy:
     needs: semver
-    if: inputs.prime-module-proxy && !inputs.dry && needs.semver.outputs.version != ''
+    if: inputs.prime-module-proxy && !inputs.dry && inputs.stage != 'version' && needs.semver.outputs.version != ''
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     permissions:
       contents: read
@@ -265,7 +384,7 @@ jobs:
 
   goreleaser:
     needs: semver
-    if: inputs.goreleaser && (inputs.dry || needs.semver.outputs.version != '')
+    if: inputs.stage == '' && inputs.goreleaser && (inputs.dry || needs.semver.outputs.version != '')
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     permissions:
       contents: write
@@ -303,3 +422,112 @@ jobs:
           args: ${{ inputs.dry && 'release --snapshot --clean' || 'release --clean' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Runs beside the caller's gate, so it only reads. It builds the version
+  # handed to it at the run's commit, because no tag exists yet.
+  build:
+    if: inputs.stage == 'build'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.files.outputs.artifact }}
+    steps:
+      - name: Refuse a build with no version, or with goreleaser off
+        if: ${{ inputs.version == '' || !inputs.goreleaser }}
+        run: |
+          echo "::error::stage build needs goreleaser on and the version that stage version returned"
+          exit 1
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # As in the goreleaser job: a self-hosted runner keeps the module cache.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ inputs.directory }}/go.mod
+          cache: ${{ runner.environment == 'github-hosted' && hashFiles(format('{0}/go.sum', inputs.directory)) != '' }}
+          cache-dependency-path: ${{ inputs.directory }}/go.sum
+
+      - if: inputs.node-version-file != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ${{ inputs.node-version-file }}
+
+      # goreleaser takes its version from a tag on the commit it builds. This
+      # one lives in the checkout and is never pushed, so publish still cuts
+      # the release's own. A tag already here is an earlier attempt's.
+      - name: Tag the version on this commit, in this checkout only
+        id: local-tag
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          tag="v${VERSION}"
+          at=$(git rev-parse --verify --quiet "refs/tags/${tag}^{commit}" || true)
+          if [ -z "$at" ]; then
+            git tag "$tag" "$GITHUB_SHA"
+          elif [ "$at" != "$GITHUB_SHA" ]; then
+            echo "::error::${tag} already points at ${at}, not at this run's ${GITHUB_SHA}"
+            exit 1
+          fi
+
+      - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+        with:
+          distribution: goreleaser
+          version: v2.17.0
+          workdir: ${{ inputs.directory }}
+          args: release --clean --skip=publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # These are the types goreleaser v2.17.0's release pipe uploads, from
+      # artifact.ReleaseUploadableTypes, by the names artifacts.json gives
+      # them. A built binary is a Binary too, so only one an archive marks
+      # Format binary is uploaded. A release block can add files or change
+      # how the release is edited, and publish applies neither, so a config
+      # with one is refused rather than released without them.
+      - name: List the files the release takes
+        id: files
+        working-directory: ${{ inputs.directory }}
+        env:
+          DIRECTORY: ${{ inputs.directory }}
+        run: |
+          for config in .config/goreleaser.yml .config/goreleaser.yaml .goreleaser.yml .goreleaser.yaml goreleaser.yml goreleaser.yaml; do
+            if [ -f "$config" ] && grep -q '^release:' "$config"; then
+              echo "::error::${config} sets a release block, which stage publish cannot apply. Leave stage empty to release it whole."
+              exit 1
+            fi
+          done
+          jq -r '
+            .[]
+            | select(
+                (.type | IN("Archive", "File", "Source", "Makeself Package", "Linux Package", "MSIX",
+                  "Flatpak", "Source RPM", "SBOM", "Wheel", "Source Dist", "Checksum", "Signature",
+                  "Certificate"))
+                or (.type == "Binary" and .extra.Format == "binary"))
+            | if (.path | startswith("dist/")) then [.name, (.path | ltrimstr("dist/"))] | @tsv
+              else error("\(.path) is outside dist/") end
+          ' dist/artifacts.json >dist/release-assets.tsv
+          if [ ! -s dist/release-assets.tsv ]; then
+            echo "::error::goreleaser built no file a release takes"
+            exit 1
+          fi
+          cat dist/release-assets.tsv
+          {
+            echo "artifact=goreleaser-dist"
+            echo 'paths<<PATHS'
+            echo "${DIRECTORY}/dist/release-assets.tsv"
+            cut -f2 dist/release-assets.tsv | sed "s|^|${DIRECTORY}/dist/|"
+            echo PATHS
+          } >>"$GITHUB_OUTPUT"
+
+      # Publish reads it in the same run, and a re-run of failed jobs reads the
+      # earlier attempt's. A day covers both.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.files.outputs.artifact }}
+          path: ${{ steps.files.outputs.paths }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1

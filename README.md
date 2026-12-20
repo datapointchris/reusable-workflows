@@ -11,7 +11,8 @@ Three workflows ship:
 - `go-semantic-release.yml` tags a version from the conventional commits and
   creates the GitHub release. It reads no language, so a repository that ships
   only a tag calls it too. On request it builds Go binaries and primes the Go
-  module proxy.
+  module proxy. Called in stages, it builds them beside the caller's gate and
+  publishes only once the gate passes.
 
 Copied into each repository, a workflow changes one repository at a time.
 Called by reference, as these are, one release here reaches every caller on its
@@ -80,6 +81,7 @@ none. The first `fix:` or `feat:` to reach main cuts one.
 | Why did a re-run of a half-finished upload pass | `python-publish.yml`'s `check-url` | the files the index already holds |
 | What version does this Go module, or tag-only repository, get next | `go-semantic-release.yml` | the caller's `.semrelrc`, when there is one |
 | Where are this release's binaries | `goreleaser: true` | `.goreleaser.yaml` in `directory` |
+| How do the binaries build while the tests run, and publish only once they pass | `stage: version`, `build`, then `publish` | the `version` and `artifact` outputs |
 | How does a binary embed a web page built at release | `node-version-file: web/.nvmrc` | the before hooks in `.goreleaser.yaml` |
 | Why does `go install <module>@latest` install the last version | `prime-module-proxy: true` | `go.mod` at the repository root |
 | Why does a `fix:` on a 0.x project cut 1.0.0 | `allow-initial-development-versions: true` | the commits since the last release |
@@ -241,6 +243,70 @@ anywhere in any commit message, and a caller's `.semrelrc` cannot switch that
 off. A major on a Go module with no `/vN` path strands every
 `go install …@latest`. So the guard is a commit hook refusing the marker,
 before the commit reaches main.
+
+## `stage` — the binaries built while the tests run, and published only once they pass
+
+Called whole, the workflow waits on the caller's gate, then builds and uploads
+in one goreleaser job. So every build waits on the tests. Called in three
+stages, only the publish waits:
+
+```yaml
+  version:                                     # semantic-release works out the version, publishing nothing
+    uses: datapointchris/reusable-workflows/.github/workflows/go-semantic-release.yml@v1
+    permissions:
+      contents: write                          # GitHub checks every job's grant at startup, skipped or not
+    with:
+      stage: version
+
+  build:
+    needs: version                             # beside validate, not after it
+    if: needs.version.outputs.version != ''
+    uses: datapointchris/reusable-workflows/.github/workflows/go-semantic-release.yml@v1
+    permissions:
+      contents: write                          # the same grant, and the build job narrows itself to read
+    with:
+      stage: build
+      version: ${{ needs.version.outputs.version }}
+      goreleaser: true
+
+  publish:
+    needs: [validate, version, build]          # the gate: nothing is cut until validate passes
+    uses: datapointchris/reusable-workflows/.github/workflows/go-semantic-release.yml@v1
+    permissions:
+      contents: write
+    with:
+      stage: publish
+      version: ${{ needs.version.outputs.version }}
+      goreleaser: true
+```
+
+- **`version` writes nothing.** A gate failing beside it leaves no tag and no
+  release. On a commit that already carries a release tag, as on a re-run or a
+  dispatch, it returns that tag's version.
+- **`build` tags the version in its own checkout and never pushes it.**
+  goreleaser runs `release --skip=publish` there. The files goreleaser's
+  release would upload go into the artifact the `artifact` output names, beside
+  `release-assets.tsv`, which maps each asset's name to its file. A
+  `.goreleaser.yaml` with a `release:` block is refused, because publish
+  uploads the files itself and applies none of that block.
+- **`publish` keeps every guard of a whole release.** A newer push that changed
+  a workflow file takes the release, a re-run finishes a tag a failed attempt
+  pushed, `dry` cuts nothing, and `prime-module-proxy` primes the proxy. It
+  refuses to release any version but the one `build` built. It uploads each
+  kept file the release lacks, so re-running it finishes an upload that
+  stopped partway.
+- **Every call grants `contents: write`.** GitHub refuses a run at startup
+  when any job of a called workflow asks more than its caller grants, even a
+  job its stage skips. The build job asks only `contents: read`, so the code
+  it builds before the gate passes holds a token that cannot write.
+- **A job of the caller's own reads the build** with `actions/download-artifact`
+  and `name: ${{ needs.build.outputs.artifact }}`. An image that carries the
+  release's binary takes it there, and pushes under its commit until publish
+  has cut the version.
+
+A failed gate throws away the build that ran beside it. The artifact lasts a
+day. After that, re-run all the jobs rather than the failed ones, so `build`
+keeps the files again.
 
 ## A failed release is finished by re-running it
 

@@ -49,11 +49,25 @@ jobs:
       directory: tests/fixtures/go
       dry: true
 
+  # stage build at a version no tag carries. Its tag stays in the job's
+  # checkout, so the fixture builds the same version on every run.
+  staged-build:
+    uses: ./.github/workflows/go-semantic-release.yml
+    permissions:
+      contents: write
+    with:
+      stage: build
+      goreleaser: true
+      directory: tests/fixtures/go
+      version: 0.0.0-fixture
+
   # noop and dry skip both finish steps. The bats suite answers their requests
   # from a stub that accepts any body. This job sends them to GitHub itself, on
-  # scratch tags it deletes on exit. It runs only on a branch, so main's release
-  # run writes nothing before it cuts a version.
+  # scratch tags it deletes on exit, and uploads what staged-build kept to the
+  # Go one. It runs only on a branch, so main's release run writes nothing
+  # before it cuts a version.
   finish-against-github:
+    needs: staged-build
     if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-26.04
     permissions:
@@ -63,7 +77,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.staged-build.outputs.artifact }}
+          path: ${{ runner.temp }}/goreleaser-dist
+
       - name: Create and check a release through each finish step
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_DIST: ${{ runner.temp }}/goreleaser-dist
         run: tests/finish-release-against-github.sh
