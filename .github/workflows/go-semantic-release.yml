@@ -397,15 +397,12 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.dry && github.sha || format('v{0}', needs.semver.outputs.version) }}
 
-      # A self-hosted runner keeps the module cache between jobs. Restoring the
-      # archive over it logs `Cannot open: File exists` for every file already
-      # there. With no go.sum, setup-go logs `Dependencies file is not found`
-      # and restores nothing.
+      # No Actions cache, because a cache entry that another run wrote could
+      # reach the release. A self-hosted runner keeps its own module cache.
       - uses: actions/setup-go@v7
         with:
           go-version-file: ${{ inputs.directory }}/go.mod
-          cache: ${{ runner.environment == 'github-hosted' && hashFiles(format('{0}/go.sum', inputs.directory)) != '' }}
-          cache-dependency-path: ${{ inputs.directory }}/go.sum
+          cache: false
 
       # A binary that embeds a web page builds the page in goreleaser's before
       # hooks, and those hooks need Node.
@@ -443,12 +440,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      # As in the goreleaser job: a self-hosted runner keeps the module cache.
+      # No Actions cache, as in the goreleaser job, because the release
+      # publishes the artifact this job builds.
       - uses: actions/setup-go@v7
         with:
           go-version-file: ${{ inputs.directory }}/go.mod
-          cache: ${{ runner.environment == 'github-hosted' && hashFiles(format('{0}/go.sum', inputs.directory)) != '' }}
-          cache-dependency-path: ${{ inputs.directory }}/go.sum
+          cache: false
 
       - if: inputs.node-version-file != ''
         uses: actions/setup-node@v7
