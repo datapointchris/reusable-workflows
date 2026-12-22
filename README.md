@@ -300,9 +300,13 @@ stages, only the publish waits:
 - **`publish` keeps every guard of a whole release.** A newer push that changed
   a workflow file takes the release, a re-run finishes a tag a failed attempt
   pushed, `dry` cuts nothing, and `prime-module-proxy` primes the proxy. It
-  refuses to release any version but the one `build` built. It uploads each
-  kept file the release lacks, so re-running it finishes an upload that
-  stopped partway.
+  uploads each kept file the release lacks, so re-running it finishes an upload
+  that stopped partway.
+- **`publish` works the version out again, and cuts it before comparing it with
+  the one `build` built.** Where the two differ, the job fails and uploads
+  nothing, but the tag and the release already exist. So a caller that sets
+  `allow-initial-development-versions` sets it on both the version and publish
+  calls.
 - **Every call grants `contents: write`.** GitHub refuses a run at startup
   when any job of a called workflow asks more than its caller grants, even a
   job its stage skips. The build job asks only `contents: read`, so the code
