@@ -82,8 +82,8 @@ it. The same holds for a pull request body, which becomes the merge commit.
 
 Third-party actions are pinned to a commit, with the release as a trailing
 comment. `actions/*` actions are pinned to their major tag. The tools those
-actions would otherwise fetch are pinned in the workflow. Each version is
-written once, where it is pinned:
+actions would otherwise fetch are pinned in the workflows. Each bullet says
+where its tool is pinned:
 
 - semantic-release by the `VERSION` of `go-semantic-release.yml`'s "Download
   semantic-release" step, which downloads it by URL and checks it against the
