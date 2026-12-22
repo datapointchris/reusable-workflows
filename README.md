@@ -54,6 +54,7 @@ jobs:
 Then it pushes the file and watches the first run:
 
 ```bash
+git add .github/workflows/release.yml           # a new file, so git must track it first
 git commit -m "ci: release from main" -- .github/workflows/release.yml  # a ci: commit cuts no version
 git push origin main                            # the push to main is the trigger
 gh run list --workflow release.yml --limit 1    # validate, then release, on that commit
