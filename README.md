@@ -55,7 +55,7 @@ Then it pushes the file and watches the first run:
 
 ```bash
 git add .github/workflows/release.yml           # a new file, so git must track it first
-git commit -m "ci: release from main" -- .github/workflows/release.yml  # a ci: commit cuts no version
+git commit -m "ci: release from main" -- .github/workflows/release.yml
 git push origin main                            # the push to main is the trigger
 gh run list --workflow release.yml --limit 1    # validate, then release, on that commit
 gh release view                                 # proves it: the tag cut, with its notes
@@ -68,9 +68,14 @@ A Go module, or a repository that ships only a tag, names
 `workflow_call` among its triggers. Once a release job calls it, it needs no
 push trigger on main of its own. With one, every job runs twice for each push.
 
-A push whose commits since the last release call for no version cuts nothing.
-The run stays green. `gh release view` then shows the previous release, or
-none. The first `fix:` or `feat:` to reach main cuts one.
+In a repository with no release tag yet, that first run cuts a version whatever
+its commits say, a `ci:` commit alone included. Python gets 0.0.0 when no commit
+calls for more. Go gets 1.0.0, or 0.1.0 under
+`allow-initial-development-versions`. To see the version before it is cut, run
+the workflow once with `noop: true` for Python or `dry: true` for Go.
+
+After that first release, a push whose commits call for no version cuts nothing.
+The run stays green, and `gh release view` shows the previous release.
 
 ## Which workflow answers which question
 
@@ -231,7 +236,7 @@ landing mid-run is never released without passing the caller's gate.
   checkout. A module in a subdirectory resolves only from a `<dir>/vX.Y.Z` tag,
   and this workflow cuts the root's `vX.Y.Z`.
 - `allow-initial-development-versions` keeps a 0.x version on 0.x. Without it,
-  the next `fix:` or `feat:` cuts 1.0.0.
+  the next commit of any type cuts 1.0.0.
 - `node-version-file` sets up Node in goreleaser's job, at the version the
   named file gives. `.goreleaser.yaml`'s `before` hooks can then build a web
   page for the binary to embed. Left empty, the job sets up no Node.
