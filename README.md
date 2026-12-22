@@ -239,10 +239,12 @@ The runner must be Linux x64. The semantic-release binary is downloaded for
 linux/amd64.
 
 go-semantic-release's analyzer majors a release on the breaking-change marker
-anywhere in any commit message, and a caller's `.semrelrc` cannot switch that
-off. A major on a Go module with no `/vN` path strands every
-`go install …@latest`. So the guard is a commit hook refusing the marker,
-before the commit reaches main.
+anywhere in a commit message whose first line is a conventional commit header.
+A caller's `.semrelrc` cannot switch that off. Under any other first line, such
+as GitHub's default `Merge pull request #1 from …`, it ignores the marker. A
+major on a Go module with no `/vN` path strands every `go install …@latest`.
+So the guard is a commit hook refusing the marker, before the commit reaches
+main.
 
 ## `stage` — the binaries built while the tests run, and published only once they pass
 

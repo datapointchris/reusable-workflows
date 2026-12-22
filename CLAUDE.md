@@ -71,7 +71,9 @@ gate is attempt 2 with no tag of its own.
 Those words, either number, colon or not, subject or body, cut a major release
 here. The commit analyzer matches them unanchored against the raw message and
 ORs the result with the configured major rules, so `.semrelrc` cannot stop it
-and it majors even a `fix:` commit.
+and it majors even a `fix:` commit. It skips a message whose first line is not
+a conventional commit header. The `conventional-pre-commit` hook requires that
+header, so treat every commit here as one the analyzer reads.
 
 A major moves `v2` and leaves `v1` behind, so every caller pinned `@v1` stops
 receiving fixes, and nothing tells them. **The ban covers a commit that merely
