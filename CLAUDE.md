@@ -102,9 +102,13 @@ where its tool is pinned:
   dependencies resolve fresh from PyPI on each run.
 - twine by `--from twine==<version>` in `python-publish.yml`'s check step.
 
-A pin moves only in a commit here. `fixtures.yml` runs a release workflow's new
-version, and the bats suite runs `python-publish.yml`'s, before any caller sees
-it.
+A pin moves only in a commit here. `fixtures.yml` runs both release workflows at
+their pins before any caller sees them. It does not run `python-publish.yml`.
+`partial-publish.bats` runs that workflow's build and upload steps with the uv
+on PATH, not the pinned one. No test runs its `twine check` step. So try a new
+twine by hand, on the files `uv build` writes for a real project:
+`uv tool run --from twine==<version> twine check dist/*`. Try a new uv there
+too, with its `build` and `publish`.
 
 ## Trusted Publishing stays in the caller
 
