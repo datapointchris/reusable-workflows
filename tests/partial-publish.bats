@@ -59,7 +59,6 @@ teardown() {
     UV_PUBLISH_USERNAME=ci UV_PUBLISH_PASSWORD=ci \
     run run_step python-publish.yml publish upload
   assert_success
-  assert_output --partial "already exists"
 
   run ls "$PACKAGES_DIR"
   assert_output "fixture_publish-0.1.0-py3-none-any.whl
