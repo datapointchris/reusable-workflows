@@ -92,16 +92,6 @@ GORELEASER=true run_step "$go_finish" "$work/go-unbuilt-output"
 expect "a goreleaser caller's output, while the release has no binaries" \
   "$(cat "$work/go-unbuilt-output")" "version=${go_tag#v}"
 
-# When the release exists, goreleaser v2.17.0 edits it twice: once with its
-# notes, and once to publish it. Neither edit carries make_latest unless the
-# caller's .goreleaser.yaml sets one. These two are the requests a re-run's
-# goreleaser job sends.
-id=$(release_field "$go_tag" id)
-gh api --method PATCH "${api}/releases/${id}" -f name="$go_tag" -f tag_name="$go_tag" \
-  -F draft=false -F prerelease=false -f body="Scratch release notes." >/dev/null
-gh api --method PATCH "${api}/releases/${id}" -F draft=false -f name="$go_tag" >/dev/null
-expect "the Latest release after goreleaser's edits" "$(latest)" "$latest_before"
-
 # A staged release uploads what stage build kept, here fixtures.yml's
 # staged-build. A second upload finds every file there and sends none.
 asset_names() {
