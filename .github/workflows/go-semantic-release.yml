@@ -74,10 +74,10 @@ on:
         description: >-
           The version cut, with no leading v. Empty when the commits since the
           last release call for none, and when this run left the release to a
-          newer push. Under dry, the version that would have been cut. On a
-          re-run that created the GitHub release for the tag a
-          failed attempt pushed, that tag's version. Under goreleaser, also
-          on a re-run that found that release with no binaries. Under
+          newer push. Under dry, the version that would have been cut. Where
+          the run created the GitHub release for the tag a failed attempt
+          pushed, in this run or an earlier one, that tag's version. Under
+          goreleaser, also where it found that release with no binaries. Under
           `stage: version`, the version this commit would cut, or a release
           tag's already on it. Under `stage: publish`, the version of the
           release on this commit, cut now or by an earlier attempt. Under
@@ -184,7 +184,7 @@ jobs:
           echo "::notice::${GITHUB_REF} is at ${tip}, past ${GITHUB_SHA}, ${why}"
           echo "superseded=true" >>"$GITHUB_OUTPUT"
 
-      # No changelog-file: the GitHub release body is the changelog. Each
+      # No changelog file: the GitHub release body is the changelog. Each
       # `--<plugin> name@version` flag replaces only the plugin name a caller's
       # .semrelrc gives. The .semrelrc's options still apply.
       #
@@ -192,27 +192,77 @@ jobs:
       # plugin that reports the branch name as the commit, and the provider then
       # tags the branch's tip when the release is created. A push landing during
       # the run would be released without passing the caller's gate.
-      - uses: go-semantic-release/action@2e9dc4247a6004f8377781bef4cb9dad273a741f # v1.24.1
+      #
+      # semantic-release retries none of its calls, so one 5xx from GitHub or
+      # the plugin registry fails an attempt. This step makes four, 15, 30 and
+      # 60 s apart. A failed attempt may have pushed its tag before GitHub
+      # refused the release. The next attempt then finds no change since that
+      # tag, and the finish step creates its release. That step reads tags from
+      # this checkout, so each retry fetches them first.
+      #
+      # An exit code from 60 to 69 means no release: no change since the last
+      # tag, or a run off the release branch.
+      - name: Work out the version and cut it with semantic-release
         id: semrel
         if: ${{ steps.tip.outputs.superseded != 'true' }}
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          bin: ${{ steps.semrel-bin.outputs.path }}
-          custom-arguments: >-
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BIN: ${{ steps.semrel-bin.outputs.path }}
+          DRY: ${{ inputs.dry || inputs.stage == 'version' }}
+          ALLOW_INITIAL: ${{ inputs.allow-initial-development-versions }}
+        run: |
+          args=(--version-file
             --provider github@1.19.0
             --provider-opt github_use_compare_commits=true
             --commit-analyzer default@1.15.0
             --ci-condition github@1.11.0
-            --changelog-generator default@1.15.0
-          allow-initial-development-versions: ${{ inputs.allow-initial-development-versions }}
-          dry: ${{ inputs.dry || inputs.stage == 'version' }}
+            --changelog-generator default@1.15.0)
+          version_file=.version
+          if [ "$DRY" = true ]; then
+            args+=(--dry)
+            version_file=.version-unreleased
+          fi
+          if [ "$ALLOW_INITIAL" = true ]; then
+            args+=(--allow-initial-development-versions)
+          fi
+
+          attempts=4
+          delay=15
+          for attempt in $(seq 1 "$attempts"); do
+            if [ "$attempt" -gt 1 ]; then
+              sleep "$delay"
+              delay=$((delay * 2))
+              if ! git fetch --quiet --tags origin; then
+                echo "::warning::fetching the tags from origin failed before attempt ${attempt} of ${attempts}"
+                continue
+              fi
+            fi
+            status=0
+            "$BIN" "${args[@]}" || status=$?
+            case $status in
+              0)
+                echo "version=$(cat "$version_file")" >>"$GITHUB_OUTPUT"
+                rm -f "$version_file"
+                exit 0
+                ;;
+              6[0-9]) exit 0 ;;
+            esac
+            echo "::warning::semantic-release exited ${status} on attempt ${attempt} of ${attempts}"
+          done
+          echo "::error::semantic-release failed all ${attempts} attempts"
+          exit 1
 
       # provider-github creates the tag, then the release. When creating the
-      # release fails, a re-run finds the tag at this run's commit.
-      # semantic-release then exits 65 with "no change", and the action returns
-      # no version. So a vX.Y.Z tag at this commit with no release is that
-      # earlier attempt's, and this step creates its release. Its version goes
-      # to the version output, so goreleaser and module-proxy run against it.
+      # release fails, the semrel step's next attempt, or a re-run, finds the
+      # tag at this run's commit. semantic-release then exits 65 with "no
+      # change", and the semrel step returns no version. So a vX.Y.Z tag at
+      # this commit with no release is that earlier attempt's, and this step
+      # creates its release. Its version goes to the version output, so
+      # goreleaser and module-proxy run against it.
+      #
+      # GitHub can answer 5xx after it has created the release, and a second
+      # POST then fails as a duplicate. So before each retry of the POST, this
+      # step reads the release again, and finding one ends the retries.
       #
       # The notes come from GitHub's generate_release_notes, because the
       # changelog generator's notes are the body GitHub refused.
@@ -239,8 +289,11 @@ jobs:
 
           releases="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases"
           release=$(mktemp)
-          status=$(curl -sS -o "$release" -w '%{http_code}' \
-            -H "Authorization: Bearer ${GH_TOKEN}" "${releases}/tags/${tag}")
+          lookup() {
+            curl -sS --retry 5 --retry-delay 20 -o "$release" -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" "${releases}/tags/${tag}"
+          }
+          status=$(lookup)
           case "$status" in
             200)
               if [ "$GORELEASER" = true ] && [ "$(jq '.assets | length' "$release")" = 0 ]; then
@@ -270,12 +323,27 @@ jobs:
             fi
           fi
 
-          jq -n --arg tag "$tag" --argjson prerelease "$prerelease" \
+          payload=$(jq -n --arg tag "$tag" --argjson prerelease "$prerelease" \
             --arg make_latest "$make_latest" \
             '{tag_name: $tag, name: $tag, prerelease: $prerelease, make_latest: $make_latest,
-              generate_release_notes: true}' |
-            curl -fsS -o /dev/null -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H 'Accept: application/vnd.github+json' --data @- "$releases"
+              generate_release_notes: true}')
+          attempts=4
+          delay=15
+          for attempt in $(seq 1 "$attempts"); do
+            if [ "$attempt" -gt 1 ]; then
+              sleep "$delay"
+              delay=$((delay * 2))
+              [ "$(lookup)" != 200 ] || break
+            fi
+            if curl -fsS -o /dev/null -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H 'Accept: application/vnd.github+json' --data "$payload" "$releases"; then
+              break
+            fi
+            if [ "$attempt" = "$attempts" ]; then
+              echo "::error::GitHub refused all ${attempts} attempts to create the release for ${tag}"
+              exit 1
+            fi
+          done
           echo "::notice::created the release for ${tag}, which an earlier attempt pushed"
           echo "version=${tag#v}" >>"$GITHUB_OUTPUT"
 

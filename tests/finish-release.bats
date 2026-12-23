@@ -197,12 +197,13 @@ POST /repos/owner/demo/releases Bearer test-token"
   assert_output "version=1.2.0"
 }
 
-@test "go: a lookup GitHub cannot answer fails the step and creates nothing" {
+# A 5xx is retried for minutes before it fails, so this refuses the lookup.
+@test "go: a lookup GitHub refuses fails the step and creates nothing" {
   lightweight_tag "$REPO" v1.2.0 "$SECOND"
-  echo 500 >"$API_STATE/lookup-status"
+  echo 403 >"$API_STATE/lookup-status"
   run go_finish "$SECOND"
   assert_failure
-  assert_output --partial "looking up the release for v1.2.0 returned HTTP 500"
+  assert_output --partial "looking up the release for v1.2.0 returned HTTP 403"
 
   assert [ ! -e "$API_STATE/created" ]
 }

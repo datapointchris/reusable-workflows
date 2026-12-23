@@ -94,6 +94,7 @@ The run stays green, and `gh release view` shows the previous release.
 | What would this run cut, without cutting it | `noop: true` for Python, `dry: true` for Go | the same commits and configuration |
 | What did this green run do | the line `Say what the release did` prints | the version cut, or the step that left it to a newer push |
 | Why did a run on a moved branch cut nothing | the run's notice | the branch and the release tags on `origin` |
+| Why did a Go release pass after a GitHub 5xx in its log | the `semrel` step's four attempts | the tags on `origin` before each retry |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
@@ -321,6 +322,16 @@ stages, only the publish waits:
 A failed gate throws away the build that ran beside it. The artifact lasts a
 day. After that, re-run all the jobs rather than the failed ones, so `build`
 keeps the files again.
+
+## A Go release retries a GitHub 5xx inside the run before it fails
+
+`go-semantic-release.yml` runs semantic-release up to four times, 15, 30 and
+60 seconds apart, because semantic-release retries none of its own calls.
+GitHub can refuse the release after an attempt has pushed its tag. The next
+attempt then finds that tag and cuts nothing. The workflow creates the tag's
+release, as a re-run would. Its own reads and writes to GitHub retry a 5xx too.
+goreleaser retries GitHub's 5xx itself. When GitHub keeps failing past those
+retries, the run fails. Re-running it then finishes the release.
 
 ## A failed release is finished by re-running it
 

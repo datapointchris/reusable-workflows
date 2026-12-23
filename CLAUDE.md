@@ -103,8 +103,8 @@ where its tool is pinned:
 
 - semantic-release by the `VERSION` of `go-semantic-release.yml`'s "Download
   semantic-release" step, which downloads it by URL and checks it against the
-  `SHA256` beside it. Its four plugins are pinned by `name@version` in
-  `custom-arguments`.
+  `SHA256` beside it. Its four plugins are pinned by `name@version` in the
+  `semrel` step's `args`.
 - goreleaser by the `version:` on `go-semantic-release.yml`'s two
   goreleaser-action steps, in the `goreleaser` and `build` jobs. The build job
   holds only `contents: read`, so it cannot share the goreleaser job, and the
@@ -156,9 +156,9 @@ Their tools run locally against the fixtures:
 - `goreleaser release --snapshot --clean` in `tests/fixtures/go`, with
   the goreleaser `go-semantic-release.yml` pins. The snapshot uploads nothing.
 
-go-semantic-release's action returns without a version, and without failing, on
-any exit code from 60 to 69. That covers both "no release needed" and a run off
-the release branch. `goreleaser-snapshot` on a branch therefore proves the
+The `semrel` step returns no version, and does not fail, on any exit code from
+60 to 69. That covers both "no release needed" and a run off the release
+branch. `goreleaser-snapshot` on a branch therefore proves the
 `semver` job runs, and says nothing about the version it would cut.
 
 `bats tests/` needs uv on PATH, from a shell or from the commit hook in a
