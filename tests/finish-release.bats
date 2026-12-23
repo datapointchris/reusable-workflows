@@ -99,14 +99,15 @@ POST /repos/owner/demo/releases Bearer test-token"
   assert [ ! -s "$GITHUB_OUTPUT" ]
 }
 
-@test "python: a tag whose release exists is left alone" {
+@test "python: a re-run of a run that cut its release reports it cut again, and creates none" {
   annotated_tag "$REPO" v0.1.0 "$SECOND"
   touch "$API_STATE/releases/v0.1.0"
   run python_finish "$FIRST" v0.1.0 0.1.0 false
   assert_success
 
   assert [ ! -e "$API_STATE/created" ]
-  assert [ ! -s "$GITHUB_OUTPUT" ]
+  run cat "$GITHUB_OUTPUT"
+  assert_output "released=true"
 }
 
 @test "python: a lookup GitHub cannot answer fails the step and creates nothing" {

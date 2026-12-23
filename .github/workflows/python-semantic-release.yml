@@ -27,9 +27,9 @@ on:
     outputs:
       released:
         description: >-
-          "true" when a version was cut. Also "true" on a re-run that created
-          the GitHub release for the tag a failed attempt pushed. "false" when
-          this run left the release to a newer push.
+          "true" when a version was cut. Also "true" on a re-run of a run that
+          cut one, so a publish that failed runs again. "false" when this run
+          left the release to a newer push.
         value: ${{ jobs.release.outputs.released }}
       version:
         description: The version cut, with no leading v.
@@ -218,6 +218,11 @@ jobs:
       # and this step creates its release. An older release's tag sits behind
       # this commit, and is left alone.
       #
+      # Where that tag's release exists, a job after it may still have failed,
+      # such as the publish. So this step reports the release as cut, and the
+      # caller's jobs run again. The tip step has already skipped this one
+      # where the tag is a newer push's.
+      #
       # The notes come from GitHub's generate_release_notes, because
       # python-semantic-release's notes are the body GitHub refused.
       #
@@ -241,7 +246,11 @@ jobs:
           status=$(curl -sS -o /dev/null -w '%{http_code}' \
             -H "Authorization: Bearer ${GH_TOKEN}" "${releases}/tags/${TAG}")
           case "$status" in
-            200) exit 0 ;;
+            200)
+              echo "::notice::an earlier attempt cut ${TAG}, so the jobs after the release run again"
+              echo "released=true" >>"$GITHUB_OUTPUT"
+              exit 0
+              ;;
             404) ;;
             *)
               echo "::error::looking up the release for ${TAG} returned HTTP ${status}"

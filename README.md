@@ -332,7 +332,10 @@ that tag, with notes GitHub generates, and reports it as cut:
 module proxy then run as they would have.
 
 A publish that failed after uploading some of its files is re-run the same
-way. `python-publish.yml` uploads only the files the index lacks.
+way. `python-publish.yml` uploads only the files the index lacks. Re-running
+every job works too: `python-semantic-release.yml` finds the release that the
+first attempt cut, and sets `released` to `true` again. So a job gated on
+`released` has to be safe to run twice for one version.
 
 goreleaser uploads its binaries after the release exists. Re-running a failed
 goreleaser job builds them from the version its earlier semver job reported. A
