@@ -15,8 +15,8 @@ on:
         default: '"ubuntu-26.04"'
       allow-initial-development-versions:
         description: >-
-          Keep a 0.x version on 0.x. Without it, the next fix: or feat: cuts
-          1.0.0.
+          Keep a 0.x version on 0.x. Without it, the next commit of any type
+          cuts 1.0.0.
         type: boolean
         default: false
       goreleaser:
