@@ -92,7 +92,8 @@ The run stays green, and `gh release view` shows the previous release.
 | Why does `go install <module>@latest` install the last version | `prime-module-proxy: true` | `go.mod` at the repository root |
 | Why does a `fix:` on a 0.x project cut 1.0.0 | `allow-initial-development-versions: true` | the commits since the last release |
 | What would this run cut, without cutting it | `noop: true` for Python, `dry: true` for Go | the same commits and configuration |
-| Why did a run on a moved branch cut nothing | the run's notice | the branch on `origin` |
+| What did this green run do | the line `Say what the release did` prints | the version cut, or the step that left it to a newer push |
+| Why did a run on a moved branch cut nothing | the run's notice | the branch and the release tags on `origin` |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
@@ -298,7 +299,8 @@ stages, only the publish waits:
   `.goreleaser.yaml` with a `release:` block is refused, because publish
   uploads the files itself and applies none of that block.
 - **`publish` keeps every guard of a whole release.** A newer push that changed
-  a workflow file takes the release, a re-run finishes a tag a failed attempt
+  a workflow file takes the release, a commit that a newer release already
+  holds is left alone, a re-run finishes a tag a failed attempt
   pushed, `dry` cuts nothing, and `prime-module-proxy` primes the proxy. It
   uploads each kept file the release lacks, so re-running it finishes an upload
   that stopped partway.
@@ -344,24 +346,26 @@ older release's tag missing its release is left alone.
 A re-run can come after a newer release has been cut. The release it creates is
 then not marked Latest, and the newer release keeps that mark.
 
-## A Go run the branch has moved past releases its own commit, unless a workflow changed since
+## A run the branch has moved past releases its own commit, unless a workflow changed since
 
 A push landing while a run waits on its gate starts a run of its own. The
 caller's workflow-level `concurrency` group holds that run pending until the
 older one ends, so two runs never cut a version at once.
 
-`go-semantic-release.yml` tags the run's commit through the API. GitHub
-answers 403 to a `GITHUB_TOKEN` tag at a commit whose workflow files differ
-from the branch's, because the token holds no `workflows` permission. It takes
-one at a commit whose workflow files match. So the `tip` step compares the
-run's commit with the branch on `origin`. Where the files match, the run
-releases its own commit, and the newer run resolves from that release. Where a
-workflow file changed since, or the commit is off the branch, the run writes a
-notice and cuts nothing.
+Both release workflows tag the run's own commit. GitHub answers 403 to a
+`GITHUB_TOKEN` tag at a commit whose workflow files differ from the branch's,
+because the token holds no `workflows` permission. It takes one at a commit
+whose workflow files match. So the `tip` step compares the run's commit with
+the branch on `origin`. Where the files match, the run releases its own commit,
+and the newer run resolves from that release. Where a workflow file changed
+since, or the commit is off the branch, the run writes a notice and cuts
+nothing.
 
-`python-semantic-release.yml` pushes a version commit on top of the run's
-commit, and the moved branch refuses it as non-fast-forward. So a Python run
-the branch has moved past always writes a notice and cuts nothing.
+A Python caller that writes its version into a file is the exception, through
+`version_toml`, `version_variables` or `assets`. Its release commits that file
+on top of the run's commit, and the moved branch refuses the push as
+non-fast-forward. So that caller's run always leaves the release to the newer
+push.
 
 A run that cuts nothing returns an empty `version` and `released` as `false`,
 so goreleaser, the module proxy and a publish job skip. The newer push's run
@@ -369,11 +373,46 @@ releases its commits.
 
 A re-run finishing a failed attempt goes on. That attempt's tag sits at the
 run's commit, or on the version commit it made directly on top. No newer run
-creates that release.
+creates that release. Any other release tag past the run's commit belongs to a
+newer push, whose release already holds the commit. A re-run that finds one
+cuts nothing.
 
 A push landing in the seconds between the check and the tag still fails the
-run, where it changes a workflow file or, for Python, at all. When the newer run fails its gate, these commits wait for the next push
+run where it changes a workflow file, or where the release writes a version
+commit. When the newer run fails its gate, these commits wait for the next push
 that passes it.
+
+## A green run says in its log what it released
+
+A release run passes when it publishes, when no commit calls for a version, and
+when it leaves the release to a newer push. The step `Say what the release did`
+prints which, as one line of the job's log:
+
+```text
+release-outcome: published v1.2.3
+release-outcome: nothing to release
+release-outcome: left to a newer push
+```
+
+The same text goes out as a `::notice::`, so the run's page shows it. A program
+reads the plain line, because reading a notice needs `checks: read` and a job's
+log needs only `actions: read`:
+
+```bash
+gh api repos/<owner>/<repo>/actions/jobs/<job id>/logs | grep -oE 'Z release-outcome: .*'
+```
+
+One job of a run prints it, and the step is skipped in every other job:
+
+| Called as | `published <tag>` | `nothing to release` | `left to a newer push` |
+| --- | --- | --- | --- |
+| `python-semantic-release.yml` | `release` | `release` | `release` |
+| `go-semantic-release.yml`, whole | `semver` | `semver` | `semver` |
+| the same with `goreleaser: true` | `goreleaser`, once the binaries are up | `semver` | `semver` |
+| the same in stages | `semver` under `stage: publish` | `semver` under `stage: version` | `semver` under `stage: publish` |
+
+A re-run of a commit that is already released names that release again. A run
+under `noop` or `dry` prints nothing, and neither does a failed job.
 
 ## Callers pin `@v1`, and a change reaches them only through a release
 

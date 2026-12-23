@@ -1,5 +1,6 @@
 #!/usr/bin/env bats
-# Each workflow's `tip` step, against a bare repository as origin.
+# Each workflow's `tip` step, against a bare repository as origin, then the
+# line its `outcome` step prints for what the run did.
 #
 # The repository has two commits. FIRST is an earlier push, and SECOND is the
 # one after it, which is where origin's main sits. Each test names the commit
@@ -25,145 +26,202 @@ setup() {
   export GITHUB_REF=refs/heads/main
   export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/github-output"
   touch "$GITHUB_OUTPUT"
+
+  # A caller whose version is the tag. A test of one that writes its version
+  # into a file replaces this.
+  export PYPROJECT="$BATS_TEST_TMPDIR/pyproject.toml"
+  export CONFIG="$BATS_TEST_TMPDIR/semantic-release.json"
+  echo '[tool.semantic_release]' >"$PYPROJECT"
+  stub_uv
 }
 
-# Usage: go_tip <run's commit>
-go_tip() {
-  GITHUB_SHA=$1 run_step go-semantic-release.yml semver tip
+# Usage: step_output <name>
+step_output() {
+  sed -n "s/^$1=//p" "$GITHUB_OUTPUT"
 }
 
-# Usage: python_tip <run's commit>
-python_tip() {
-  GITHUB_SHA=$1 run_step python-semantic-release.yml release tip
+# Prints what a run's outcome step does. semantic-release cuts the version only
+# where the tip step lets it, and an empty one stands for finding none to cut.
+#
+# Usage: go_run <run's commit> [version semantic-release cuts]
+go_run() {
+  export GITHUB_SHA=$1
+  run_step go-semantic-release.yml semver tip >/dev/null || return 1
+  local superseded version=${2:-}
+  superseded=$(step_output superseded)
+  [ -z "$superseded" ] || version=
+  SUPERSEDED=$superseded VERSION=$version run_step go-semantic-release.yml semver outcome
 }
 
-# Usage: step_condition <workflow file> <job> <step id>
-step_condition() {
-  JOB="$2" ID="$3" yq '.jobs[strenv(JOB)].steps[] | select(.id == strenv(ID)) | .if' \
-    "$WORKFLOWS/$1"
+# The same for the Python workflow. python-semantic-release names the last
+# release's tag where it cuts none.
+#
+# Usage: python_run <run's commit> <tag python-semantic-release names>
+python_run() {
+  export GITHUB_SHA=$1
+  run_step python-semantic-release.yml release config || return 1
+  VERSION_COMMIT=$(step_output version_commit) TAG_PATTERN=$(step_output tag_pattern) \
+    run_step python-semantic-release.yml release tip >/dev/null || return 1
+  local superseded tag=$2
+  superseded=$(step_output superseded)
+  if [ -n "$superseded" ]; then
+    tag=
+  elif ! git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+    annotated_tag "$REPO" "$tag" "$1"
+  fi
+  SUPERSEDED=$superseded TAG=$tag run_step python-semantic-release.yml release outcome
 }
 
-assert_released_here() {
+# Usage: assert_outcome <what the run did>
+assert_outcome() {
   assert_success
-  assert_output ""
-  run cat "$GITHUB_OUTPUT"
-  assert_output ""
-}
-
-# Usage: assert_superseded [origin's main]
-assert_superseded() {
-  assert_success
-  assert_output "::notice::refs/heads/main is at ${1:-$SECOND}, past ${FIRST}, so the run for a later push releases these commits"
-  run cat "$GITHUB_OUTPUT"
-  assert_output "superseded=true"
+  assert_output "release-outcome: $1
+::notice::release-outcome: $1"
 }
 
 # Pushes a commit that changes a workflow file, which GitHub refuses
-# GITHUB_TOKEN a tag behind. Prints the commit.
+# GITHUB_TOKEN a tag behind.
 push_workflow_change() {
   mkdir -p "$REPO/.github/workflows"
   echo "name: changed" >"$REPO/.github/workflows/changed.yml"
   git -C "$REPO" add .github/workflows/changed.yml
   commit "$REPO" "ci: change a workflow" >/dev/null
   git -C "$REPO" push --quiet origin main
-  git -C "$REPO" rev-parse HEAD
 }
 
-# Usage: assert_go_superseded <origin's main>
-assert_go_superseded() {
-  assert_success
-  assert_output "::notice::refs/heads/main is at $1, past ${FIRST}, and a workflow file changed since or this commit is off the branch, so the run for a later push releases these commits"
-  run cat "$GITHUB_OUTPUT"
-  assert_output "superseded=true"
-}
+# Whether a step runs, from its own if: and the values handed here. A name not
+# given is empty, as an unset output is.
+#
+# Usage: step_runs <workflow file> <job> <step id> [<name>=<value>]...
+step_runs() {
+  local condition
+  condition=$(JOB="$2" ID="$3" yq '.jobs[strenv(JOB)].steps[] | select(.id == strenv(ID)) | .if' "$WORKFLOWS/$1")
+  python3 - "$condition" "${@:4}" <<'EOF'
+import re, sys
 
-@test "go: a run at the branch tip releases" {
-  run go_tip "$SECOND"
-  assert_released_here
+values = dict(pair.split("=", 1) for pair in sys.argv[2:])
+condition = sys.argv[1].strip().removeprefix("${{").removesuffix("}}")
+condition = re.sub(r"\b(?:inputs|steps|needs)\.[\w.-]+", lambda name: repr(values.get(name[0], "")), condition)
+condition = re.sub(r"!(?!=)", " not ", condition.replace("||", " or ").replace("&&", " and "))
+sys.exit(not eval(condition.strip()))
+EOF
 }
 
 @test "go: a run the branch has moved past releases its own commit where no workflow changed" {
-  run go_tip "$FIRST"
-  assert_success
-  assert_output "::notice::refs/heads/main is at ${SECOND}, past ${FIRST}, with the same workflow files, so this run releases its own commit"
-  run cat "$GITHUB_OUTPUT"
-  assert_output ""
+  run go_run "$FIRST" 0.1.0
+  assert_outcome "published v0.1.0"
 }
 
 @test "go: a run past a workflow change leaves the release to the newer push" {
-  third=$(push_workflow_change)
-  run go_tip "$FIRST"
-  assert_go_superseded "$third"
+  # A major tag names no version, so it does not hold the run.
+  lightweight_tag "$REPO" v1 "$FIRST"
+  push_workflow_change
+  run go_run "$FIRST" 0.1.0
+  assert_outcome "left to a newer push"
 }
 
 @test "go: a re-run finishing its own tag goes on after a workflow change" {
   lightweight_tag "$REPO" v0.1.0 "$FIRST"
-  push_workflow_change >/dev/null
-  run go_tip "$FIRST"
-  assert_released_here
+  push_workflow_change
+  run go_run "$FIRST"
+  assert_outcome "published v0.1.0"
 }
 
-@test "go: a tag naming no version does not hold the run" {
-  lightweight_tag "$REPO" v1 "$FIRST"
-  third=$(push_workflow_change)
-  run go_tip "$FIRST"
-  assert_go_superseded "$third"
+@test "go: a re-run of a commit a newer release holds leaves that release alone" {
+  lightweight_tag "$REPO" v0.1.0 "$SECOND"
+  run go_run "$FIRST" 0.1.1
+  assert_outcome "left to a newer push"
 }
 
-@test "go: a branch origin does not have fails the run" {
-  GITHUB_REF=refs/heads/gone run go_tip "$SECOND"
+@test "go: one job of each release says what it did, staged or whole" {
+  export GITHUB_SHA=$SECOND
+  semver=(go-semantic-release.yml semver outcome)
+  cut=steps.semrel.outputs.version=0.1.0
+
+  run step_runs "${semver[@]}" inputs.stage=version
+  assert_success
+  SUPERSEDED='' VERSION='' run run_step "${semver[@]}"
+  assert_outcome "nothing to release"
+
+  run step_runs "${semver[@]}" inputs.stage=version "$cut"
   assert_failure
-  assert_output "::error::origin has no refs/heads/gone to release from"
+  run step_runs "${semver[@]}" inputs.stage=version steps.tagged.outputs.version=0.1.0
+  assert_failure
+
+  run step_runs "${semver[@]}" inputs.stage=publish inputs.goreleaser=true "$cut"
+  assert_success
+  SUPERSEDED='' VERSION=0.1.0 run run_step "${semver[@]}"
+  assert_outcome "published v0.1.0"
+
+  run step_runs "${semver[@]}" inputs.stage=publish inputs.goreleaser=true
+  assert_success
+  SUPERSEDED=true VERSION='' run run_step "${semver[@]}"
+  assert_outcome "left to a newer push"
+
+  run step_runs "${semver[@]}" "$cut"
+  assert_success
+  run step_runs "${semver[@]}" inputs.goreleaser=true
+  assert_success
+  run step_runs "${semver[@]}" inputs.goreleaser=true "$cut"
+  assert_failure
+  VERSION=0.1.0 run run_step go-semantic-release.yml goreleaser outcome
+  assert_outcome "published v0.1.0"
 }
 
-@test "go: the release and finish steps skip a superseded run" {
-  run step_condition go-semantic-release.yml semver semrel
-  assert_output "\${{ steps.tip.outputs.superseded != 'true' }}"
-  run step_condition go-semantic-release.yml semver finish
-  assert_output --partial "steps.tip.outputs.superseded != 'true' &&"
+@test "python: a run the branch has moved past releases its own commit where no workflow changed" {
+  run python_run "$FIRST" v0.1.0
+  assert_outcome "published v0.1.0"
 }
 
-@test "python: a run at the branch tip releases" {
-  run python_tip "$SECOND"
-  assert_released_here
+@test "python: a run past a workflow change leaves the release to the newer push" {
+  push_workflow_change
+  run python_run "$FIRST" v0.1.0
+  assert_outcome "left to a newer push"
 }
 
-@test "python: a run the branch has moved past leaves the release to the newer push" {
-  run python_tip "$FIRST"
-  assert_superseded
+@test "python: a run the branch has moved past leaves a version file's release to the newer push" {
+  echo 'version_variables = ["README.md:rev:tf"]' >>"$PYPROJECT"
+  run python_run "$FIRST" v0.1.0
+  assert_outcome "left to a newer push"
 }
 
 @test "python: a re-run finishing the tag on its version commit goes on" {
   # The failed attempt committed the version onto FIRST and tagged that.
+  echo 'version_variables = ["README.md:rev:tf"]' >>"$PYPROJECT"
   annotated_tag "$REPO" v0.1.0 "$SECOND"
-  run python_tip "$FIRST"
-  assert_released_here
+  run python_run "$FIRST" v0.1.0
+  assert_outcome "published v0.1.0"
 }
 
-@test "python: a re-run finishing a tag at its own commit goes on" {
+@test "python: a re-run finishing a tag at its own commit goes on after a workflow change" {
   annotated_tag "$REPO" v0.1.0 "$FIRST"
-  run python_tip "$FIRST"
-  assert_released_here
+  push_workflow_change
+  run python_run "$FIRST" v0.1.0
+  assert_outcome "published v0.1.0"
 }
 
-@test "python: the newer push's release does not hold the run" {
-  # SECOND is the newer push, and its run committed the version on top of it.
-  version_commit=$(commit "$REPO" "chore(release): 0.1.0")
-  annotated_tag "$REPO" v0.1.0 "$version_commit"
-  git push --quiet origin main
-  run python_tip "$FIRST"
-  assert_superseded "$version_commit"
+@test "python: a re-run of a commit a newer release holds leaves that release alone" {
+  # SECOND sits directly on FIRST, where a version commit would. This caller
+  # writes none, so SECOND is a newer push.
+  annotated_tag "$REPO" v0.1.0 "$SECOND"
+  run python_run "$FIRST" v0.1.1
+  assert_outcome "left to a newer push"
 }
 
-@test "python: a branch origin does not have fails the run" {
-  GITHUB_REF=refs/heads/gone run python_tip "$SECOND"
+@test "python: a run whose commits call for no version says so" {
+  annotated_tag "$REPO" v0.1.0 "$FIRST"
+  run python_run "$SECOND" v0.1.0
+  assert_outcome "nothing to release"
+}
+
+@test "the release and finish steps skip a superseded run" {
+  superseded=steps.tip.outputs.superseded=true
+  run step_runs go-semantic-release.yml semver semrel "$superseded"
   assert_failure
-  assert_output "::error::origin has no refs/heads/gone to release from"
-}
-
-@test "python: the release and finish steps skip a superseded run" {
-  run step_condition python-semantic-release.yml release release
-  assert_output "\${{ steps.tip.outputs.superseded != 'true' }}"
-  run step_condition python-semantic-release.yml release finish
-  assert_output --partial "steps.tip.outputs.superseded != 'true' &&"
+  run step_runs go-semantic-release.yml semver finish "$superseded"
+  assert_failure
+  run step_runs python-semantic-release.yml release release "$superseded"
+  assert_failure
+  run step_runs python-semantic-release.yml release finish "$superseded" steps.release.outputs.released=false
+  assert_failure
 }

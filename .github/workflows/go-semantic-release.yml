@@ -73,8 +73,8 @@ on:
       version:
         description: >-
           The version cut, with no leading v. Empty when the commits since the
-          last release call for none, and when the branch has moved past this
-          run's commit and changed a workflow file since. Under dry, the version that would have been cut. On a
+          last release call for none, and when this run left the release to a
+          newer push. Under dry, the version that would have been cut. On a
           re-run that created the GitHub release for the tag a
           failed attempt pushed, that tag's version. Under goreleaser, also
           on a re-run that found that release with no binaries. Under
@@ -152,12 +152,13 @@ jobs:
       # commits instead, and so does it where this commit is off the branch.
       #
       # A re-run that finds a release tag at this commit is finishing an earlier
-      # attempt, and no newer run creates that release, so it goes on. The tags
-      # say so where the run attempt cannot: a re-run after a failed gate is
-      # attempt 2.
+      # attempt, and no newer run creates that release, so it goes on. A release
+      # tag past this commit is a newer push's, and that release holds these
+      # commits already. The tags say so where the run attempt cannot: a re-run
+      # after a failed gate is attempt 2.
       #
       # `stage: version` writes nothing, so publish runs this check instead.
-      - name: Leave the release to a newer push where a workflow changed since
+      - name: Leave the release to a newer push where this commit cannot take it
         id: tip
         if: ${{ !inputs.dry && inputs.stage != 'version' }}
         run: |
@@ -170,12 +171,17 @@ jobs:
           [ "$tip" != "$GITHUB_SHA" ] || exit 0
           [ -z "$(git tag --points-at "$GITHUB_SHA" --list 'v[0-9]*.[0-9]*.[0-9]*')" ] || exit 0
           git fetch --quiet --no-tags origin "$tip"
-          if git merge-base --is-ancestor "$GITHUB_SHA" "$tip" &&
+          newer=$(git tag --contains "$GITHUB_SHA" --merged "$tip" --sort=version:refname --list 'v[0-9]*.[0-9]*.[0-9]*' | sed -n 1p)
+          if [ -n "$newer" ]; then
+            why="and ${newer} already holds these commits"
+          elif git merge-base --is-ancestor "$GITHUB_SHA" "$tip" &&
             git diff --quiet "$GITHUB_SHA" "$tip" -- .github/workflows; then
             echo "::notice::${GITHUB_REF} is at ${tip}, past ${GITHUB_SHA}, with the same workflow files, so this run releases its own commit"
             exit 0
+          else
+            why="and a workflow file changed since or this commit is off the branch, so the run for a later push releases these commits"
           fi
-          echo "::notice::${GITHUB_REF} is at ${tip}, past ${GITHUB_SHA}, and a workflow file changed since or this commit is off the branch, so the run for a later push releases these commits"
+          echo "::notice::${GITHUB_REF} is at ${tip}, past ${GITHUB_SHA}, ${why}"
           echo "superseded=true" >>"$GITHUB_OUTPUT"
 
       # No changelog-file: the GitHub release body is the changelog. Each
@@ -351,6 +357,38 @@ jobs:
             echo "uploaded ${name}"
           done <"${DIST}/release-assets.tsv"
 
+      # A program waiting on this commit reads the plain line from the log of
+      # the job where this step ran. A person reads the notice on the run's
+      # page. The step's name and the line's prefix stay as they are, because
+      # those readers match them.
+      #
+      # The job that finishes the release says it was published, so one job per
+      # run speaks. Where a version goes on to the goreleaser job or to stage
+      # publish, this step skips and that job says it. A re-run that finds this
+      # commit released already hands no version on, and names its tag here.
+      - name: Say what the release did
+        id: outcome
+        if: >-
+          ${{ !inputs.dry && (inputs.stage == 'publish' || (inputs.stage == '' && !inputs.goreleaser) ||
+          (steps.semrel.outputs.version || steps.finish.outputs.version || steps.tagged.outputs.version) == '') }}
+        env:
+          SUPERSEDED: ${{ steps.tip.outputs.superseded }}
+          VERSION: ${{ steps.released.outputs.version || steps.semrel.outputs.version || steps.finish.outputs.version }}
+        run: |
+          tag=${VERSION:+v${VERSION}}
+          if [ -z "$tag" ]; then
+            tag=$(git tag --points-at "$GITHUB_SHA" --sort=version:refname --list 'v[0-9]*.[0-9]*.[0-9]*' | tail -n 1)
+          fi
+          if [ "$SUPERSEDED" = true ]; then
+            outcome="left to a newer push"
+          elif [ -n "$tag" ]; then
+            outcome="published ${tag}"
+          else
+            outcome="nothing to release"
+          fi
+          echo "release-outcome: ${outcome}"
+          echo "::notice::release-outcome: ${outcome}"
+
   # module-proxy is its own job, so a failed fetch leaves goreleaser running.
   # The run still goes red, and re-running the failed job retries the fetch.
   module-proxy:
@@ -420,6 +458,16 @@ jobs:
           args: ${{ inputs.dry && 'release --snapshot --clean' || 'release --clean' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The same step as semver's, which skips where this job runs.
+      - name: Say what the release did
+        id: outcome
+        if: ${{ !inputs.dry }}
+        env:
+          VERSION: ${{ needs.semver.outputs.version }}
+        run: |
+          echo "release-outcome: published v${VERSION}"
+          echo "::notice::release-outcome: published v${VERSION}"
 
   # Runs beside the caller's gate, so it only reads. It builds the version
   # handed to it at the run's commit, because no tag exists yet.

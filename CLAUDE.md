@@ -49,13 +49,18 @@ on their next run.
 ## A step that writes to the remote is gated on the `tip` step
 
 Each workflow's `tip` step reads the branch on `origin`, and where it sets
-`superseded`, the release step and `finish` skip. The newer push's run
-releases those commits. Python sets it whenever the branch has moved past the
-run's commit, because the moved branch refuses its version commit as
-non-fast-forward. Go sets it only where a workflow file changed since or the
-commit is off the branch, because GitHub answers 403 to a `GITHUB_TOKEN` tag at
-a commit whose workflow files differ from the branch's. Otherwise a Go run
-releases its own commit, so a watcher of that commit finds it in a version.
+`superseded`, the release step and `finish` skip. It sets it in these cases:
+
+- A workflow file changed since, or the commit is off the branch. GitHub
+  answers 403 to a `GITHUB_TOKEN` tag at a commit whose workflow files differ
+  from the branch's.
+- A newer push's release tag sits past the run's commit, so that release holds
+  the commit already.
+- In Python, the branch has moved and the release writes a version commit. The
+  moved branch refuses that commit as non-fast-forward.
+
+Otherwise a run releases its own commit, so a watcher of that commit finds it
+in a version.
 
 A new step that pushes, tags or creates a release takes the same condition.
 Under `stage: publish`, the upload reads the `released` step's version, and
@@ -65,6 +70,15 @@ Under `stage: publish`, the upload reads the `released` step's version, and
 A re-run finishing its own tag is not superseded. The step works that out from
 where the tags sit, never from `GITHUB_RUN_ATTEMPT`. A re-run after a failed
 gate is attempt 2 with no tag of its own.
+
+## The `release-outcome:` line and the name of its step are read by programs
+
+`Say what the release did` is the last step of the job that finishes a release.
+Programs outside this repository find the job by that step's name and match the
+line it prints, so a changed name or prefix ends their wait with no answer.
+Several callers print the same line from a `release.yml` of their own. The
+README lists which job speaks for each way of calling a workflow. A new path
+through a workflow keeps to one job that runs the step.
 
 ## Never write the breaking-change trailer in a commit message
 

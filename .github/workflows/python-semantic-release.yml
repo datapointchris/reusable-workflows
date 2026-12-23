@@ -29,7 +29,7 @@ on:
         description: >-
           "true" when a version was cut. Also "true" on a re-run that created
           the GitHub release for the tag a failed attempt pushed. "false" when
-          the branch has moved past this run's commit.
+          this run left the release to a newer push.
         value: ${{ jobs.release.outputs.released }}
       version:
         description: The version cut, with no leading v.
@@ -87,7 +87,12 @@ jobs:
       # this step writes the caller's whole table with the default added. Paths
       # in the table resolve from the directory the release step runs in, not
       # from this file's.
-      - name: Default a first release's notes to one line
+      #
+      # version_commit says whether the release writes a commit. It does where
+      # the table names a file that holds the version, or an asset to commit.
+      # tag_pattern is the caller's tag_format as a pattern `git tag` takes, so
+      # the tip step reads release tags alone.
+      - name: Read the caller's release table, and default a first release's notes to one line
         id: config
         env:
           UV: ${{ steps.uv.outputs.path }}
@@ -103,24 +108,41 @@ jobs:
           templates.setdefault("mask_initial_release", True)
           with open(os.environ["CONFIG"], "w") as f:
               json.dump({"semantic_release": table}, f)
+
+          commits = any(table.get(key) for key in ("version_toml", "version_variables", "assets"))
+          tag_format = table.get("tag_format", "v{version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              print(f"version_commit={str(commits).lower()}", file=f)
+              print(f"tag_pattern={tag_format.replace('{version}', '[0-9]*.[0-9]*.[0-9]*')}", file=f)
           EOF
 
       # A push landing while this run waits on the caller's gate starts a run of
-      # its own. That run resolves from the same last release, so it releases
-      # this run's commits too, under the same version. Whichever pushes second
-      # fails: GitHub answers 403 to the tag, or the moved branch refuses a
-      # version commit as non-fast-forward.
+      # its own, and the caller's concurrency group holds it until this one
+      # ends. So this run releases its own commit, and the newer run resolves
+      # from that release. A watcher of this commit then finds it in a version.
+      #
+      # The newer run releases these commits instead in two cases:
+      # - The release writes a version commit. The moved branch refuses it as
+      #   non-fast-forward.
+      # - A push since changed a workflow file, or this commit is off the
+      #   branch. GitHub refuses GITHUB_TOKEN a tag at a commit whose workflow
+      #   files differ from the branch's, because the token holds no workflows
+      #   permission.
       #
       # An earlier attempt of this run may have released already. Its tag sits
       # on this commit, or on the version commit it made directly on top. A
       # re-run that finds that tag is finishing the attempt, and no newer run
-      # creates that release, so it goes on. A newer run's tag sits on the newer
-      # push, or on a version commit above it, and does not hold this run. The
-      # tags say so where the run attempt cannot: a re-run after a failed gate
-      # is attempt 2 and still races.
-      - name: Leave the release to a newer push
+      # creates that release, so it goes on. Any other release tag past this
+      # commit is a newer push's, and that release holds these commits already.
+      # Where the release writes no version commit, the commit on top is a
+      # newer push too. The tags say so where the run attempt cannot: a re-run
+      # after a failed gate is attempt 2.
+      - name: Leave the release to a newer push where this commit cannot take it
         id: tip
         if: ${{ !inputs.noop }}
+        env:
+          VERSION_COMMIT: ${{ steps.config.outputs.version_commit }}
+          TAG_PATTERN: ${{ steps.config.outputs.tag_pattern }}
         run: |
           tip=$(git ls-remote origin "$GITHUB_REF")
           tip=${tip%%[[:space:]]*}
@@ -129,14 +151,27 @@ jobs:
             exit 1
           fi
           [ "$tip" != "$GITHUB_SHA" ] || exit 0
-          for tag in $(git tag --contains "$GITHUB_SHA"); do
+          for tag in $(git tag --contains "$GITHUB_SHA" --list "$TAG_PATTERN"); do
             tagged=$(git rev-parse "${tag}^{commit}")
-            if [ "$tagged" = "$GITHUB_SHA" ] ||
-              [ "$(git rev-parse --verify --quiet "${tagged}^")" = "$GITHUB_SHA" ]; then
+            [ "$tagged" != "$GITHUB_SHA" ] || exit 0
+            if [ "$VERSION_COMMIT" = true ] && [ "$(git rev-parse "${tagged}^")" = "$GITHUB_SHA" ]; then
               exit 0
             fi
           done
-          echo "::notice::${GITHUB_REF} is at ${tip}, past ${GITHUB_SHA}, so the run for a later push releases these commits"
+          git fetch --quiet --no-tags origin "$tip"
+          newer=$(git tag --contains "$GITHUB_SHA" --merged "$tip" --sort=version:refname --list "$TAG_PATTERN" | sed -n 1p)
+          if [ -n "$newer" ]; then
+            why="and ${newer} already holds these commits"
+          elif [ "$VERSION_COMMIT" = true ]; then
+            why="and the branch refuses a version commit made here, so the run for a later push releases these commits"
+          elif git merge-base --is-ancestor "$GITHUB_SHA" "$tip" &&
+            git diff --quiet "$GITHUB_SHA" "$tip" -- .github/workflows; then
+            echo "::notice::${GITHUB_REF} is at ${tip}, past ${GITHUB_SHA}, with the same workflow files, so this run releases its own commit"
+            exit 0
+          else
+            why="and a workflow file changed since or this commit is off the branch, so the run for a later push releases these commits"
+          fi
+          echo "::notice::${GITHUB_REF} is at ${tip}, past ${GITHUB_SHA}, ${why}"
           echo "superseded=true" >>"$GITHUB_OUTPUT"
 
       # python-semantic-release runs from PyPI under the pinned uv, so the job
@@ -149,6 +184,9 @@ jobs:
       #
       # The GitHub release body is the changelog, built from the same commits,
       # so no CHANGELOG.md is written or tracked.
+      #
+      # Without --no-commit it pushes the branch before the tag, even with
+      # nothing to commit. A branch that has moved on refuses that push.
       - name: Cut the release
         id: release
         if: ${{ steps.tip.outputs.superseded != 'true' }}
@@ -158,13 +196,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CONFIG: ${{ runner.temp }}/semantic-release.json
           NOOP: ${{ inputs.noop }}
+          VERSION_COMMIT: ${{ steps.config.outputs.version_commit }}
         run: |
           root_options=(-v -c "$CONFIG")
           if [ "$NOOP" = true ]; then
             root_options+=(--noop)
           fi
+          version_options=(--no-changelog)
+          if [ "$VERSION_COMMIT" != true ]; then
+            version_options+=(--no-commit)
+          fi
           "$UV" tool run --python '>=3.11' --from python-semantic-release==9.21.2 \
-            semantic-release "${root_options[@]}" version --no-changelog
+            semantic-release "${root_options[@]}" version "${version_options[@]}"
 
       # python-semantic-release pushes the tag, then creates the release. When
       # creating the release fails, a re-run checks out this run's commit
@@ -228,3 +271,28 @@ jobs:
               -H 'Accept: application/vnd.github+json' --data @- "$releases"
           echo "::notice::created the release for ${TAG}, which an earlier attempt pushed"
           echo "released=true" >>"$GITHUB_OUTPUT"
+
+      # A program waiting on this commit reads the plain line from this job's
+      # log, where the step's name tells it which job to read. A person reads
+      # the notice on the run's page. The step's name and the line's prefix
+      # stay as they are, because those readers match them.
+      #
+      # python-semantic-release names the last release's tag where it cut none.
+      # That tag sits behind this commit, unless an earlier attempt cut it here.
+      - name: Say what the release did
+        id: outcome
+        if: ${{ !inputs.noop }}
+        env:
+          SUPERSEDED: ${{ steps.tip.outputs.superseded }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          if [ "$SUPERSEDED" = true ]; then
+            outcome="left to a newer push"
+          elif [ -n "$TAG" ] && git rev-parse --quiet --verify "refs/tags/${TAG}" >/dev/null &&
+            git merge-base --is-ancestor "$GITHUB_SHA" "refs/tags/${TAG}"; then
+            outcome="published ${TAG}"
+          else
+            outcome="nothing to release"
+          fi
+          echo "release-outcome: ${outcome}"
+          echo "::notice::release-outcome: ${outcome}"

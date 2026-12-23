@@ -12,6 +12,7 @@ setup() {
   stub_uv
   export PYPROJECT="$BATS_TEST_TMPDIR/pyproject.toml"
   export CONFIG="$BATS_TEST_TMPDIR/semantic-release.json"
+  export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/github-output"
 }
 
 config_step() {
