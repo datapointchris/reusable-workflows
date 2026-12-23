@@ -65,7 +65,8 @@ on:
       version:
         description: >-
           The version that `stage: version` returned, with no leading v.
-          `build` builds it, and `publish` refuses to cut any other.
+          `build` builds it. `publish` works out its own version and cuts it,
+          then fails where that is not this one, before it uploads a file.
         type: string
         default: ''
     outputs:
