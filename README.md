@@ -447,8 +447,9 @@ create a release on GitHub itself, on scratch tags the run deletes.
 local pypiserver that already holds part of the release.
 
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,
-uv, twine, and python-semantic-release by its version on PyPI. Handed no binary,
-the go-semantic-release action downloads the newest semantic-release on every
-run, and that binary downloads the newest plugins. Either would change how
-every caller's version is worked out, with no commit here. A version of any of
-them moves only in a commit here, and reaches callers only through a release.
+uv, twine, and python-semantic-release by its version on PyPI. semantic-release
+and each of its plugins are downloaded from their GitHub releases and checked
+against a sha256 in the workflow. So semantic-release never asks its plugin
+registry for a plugin. That registry serves both the plugin and its checksum.
+A version of any of them moves only in a commit here, and reaches callers only
+through a release.

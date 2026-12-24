@@ -101,10 +101,13 @@ comment. `actions/*` actions are pinned to their major tag. The tools those
 actions would otherwise fetch are pinned in the workflows. Each bullet says
 where its tool is pinned:
 
-- semantic-release by the `VERSION` of `go-semantic-release.yml`'s "Download
-  semantic-release" step, which downloads it by URL and checks it against the
-  `SHA256` beside it. Its four plugins are pinned by `name@version` in the
-  `semrel` step's `args`.
+- semantic-release by the `VERSION` of `go-semantic-release.yml`'s `semrel-bin`
+  step. That step downloads it by URL and checks it against the `SHA256` beside
+  it. Its four plugins are pinned by the `PLUGINS` rows of the same step, each
+  with its version and sha256, and again by `name@version` in the `semrel`
+  step's `args`. The two move together. When they differ, the run fails,
+  because the `semrel` step points `--plugin-resolver-endpoint` at a host that
+  never resolves.
 - goreleaser by the `version:` on `go-semantic-release.yml`'s two
   goreleaser-action steps, in the `goreleaser` and `build` jobs. The build job
   holds only `contents: read`, so it cannot share the goreleaser job, and the

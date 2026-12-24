@@ -125,14 +125,23 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Handed no binary, the action downloads the newest semantic-release on
-      # every run, and the binary downloads the newest plugins. Either would
-      # change how every caller's version is worked out, with no commit here.
-      - name: Download semantic-release
+      # semantic-release asks its plugin registry for any plugin it lacks, and
+      # the registry serves the bytes and the checksum they are checked against.
+      # So each plugin is downloaded from its GitHub release and checked against
+      # a sha256 kept here, as semantic-release itself is. semantic-release
+      # reads .semrel/<os>_<arch>/<type>-<name>/<version>/ before it asks the
+      # registry, and runs the executable file it finds there.
+      - name: Download semantic-release and its plugins
         id: semrel-bin
         env:
           VERSION: v2.31.0
           SHA256: b8f518b1aeb1d1742f4e6e91a179b707cea4309a64fe3854f465bf724f04f6d3
+          # <directory semantic-release reads> <release repository> <version> <sha256>
+          PLUGINS: |
+            provider-github             provider-github             1.19.0 71bdcfdc169f3d9d9b8ea4f8b7f077dfa6725775073f2b9df6dc71f28c338509
+            commit-analyzer-default     commit-analyzer-cz          1.15.0 992632c67f20338ff76dc81d7672f5eca51b8df3b690e5d0eb35ea4cf0a2de61
+            condition-github            condition-github            1.11.0 768ea08b520e2dee2f082b3f92d3c3c81a31bd586822a6dabd74d1dc8db0873d
+            changelog-generator-default changelog-generator-default 1.15.0 166ba31b826f5e60d1b53a1190b2340e989295f35a28c45d668be1679b9b18ff
         run: |
           bin="${RUNNER_TEMP}/semantic-release"
           curl -fsSL --retry 5 --retry-delay 20 -o "$bin" \
@@ -140,6 +149,17 @@ jobs:
           echo "${SHA256}  ${bin}" | sha256sum -c -
           chmod +x "$bin"
           echo "path=${bin}" >> "$GITHUB_OUTPUT"
+
+          while read -r dir repo version sha256; do
+            [ -n "$dir" ] || continue
+            asset="${repo}_v${version}_linux_amd64"
+            plugin=".semrel/linux_amd64/${dir}/${version}/${asset}"
+            mkdir -p "${plugin%/*}"
+            curl -fsSL --retry 5 --retry-delay 20 -o "$plugin" \
+              "https://github.com/go-semantic-release/${repo}/releases/download/v${version}/${asset}"
+            echo "${sha256}  ${plugin}" | sha256sum -c -
+            chmod +x "$plugin"
+          done <<<"$PLUGINS"
 
       # A push landing while this run waits on the caller's gate starts a run of
       # its own, and the caller's concurrency group holds it until this one
@@ -193,12 +213,19 @@ jobs:
       # tags the branch's tip when the release is created. A push landing during
       # the run would be released without passing the caller's gate.
       #
-      # semantic-release retries none of its calls, so one 5xx from GitHub or
-      # the plugin registry fails an attempt. This step makes four, 15, 30 and
-      # 60 s apart. A failed attempt may have pushed its tag before GitHub
-      # refused the release. The next attempt then finds no change since that
-      # tag, and the finish step creates its release. That step reads tags from
-      # this checkout, so each retry fetches them first.
+      # When .semrel lacks a plugin, semantic-release asks the resolver
+      # endpoint. That endpoint names a host that never resolves, so the run
+      # fails rather than downloading. A version below that differs from the
+      # download step's is such a miss. The batch prefetch would also ask for
+      # files-updater-npm. That default plugin loads only under --update, so
+      # each plugin is looked up as it loads.
+      #
+      # semantic-release retries none of its calls, so one 5xx from GitHub
+      # fails an attempt. This step makes four, 15, 30 and 60 s apart. A failed
+      # attempt may have pushed its tag before GitHub refused the release. The
+      # next attempt then finds no change since that tag, and the finish step
+      # creates its release. That step reads tags from this checkout, so each
+      # retry fetches them first.
       #
       # An exit code from 60 to 69 means no release: no change since the last
       # tag, or a run off the release branch.
@@ -212,6 +239,8 @@ jobs:
           ALLOW_INITIAL: ${{ inputs.allow-initial-development-versions }}
         run: |
           args=(--version-file
+            --plugin-resolver-endpoint http://plugin-registry.invalid
+            --plugin-resolver-disable-batch-prefetch
             --provider github@1.19.0
             --provider-opt github_use_compare_commits=true
             --commit-analyzer default@1.15.0
