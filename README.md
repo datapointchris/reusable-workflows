@@ -95,6 +95,7 @@ The run stays green, and `gh release view` shows the previous release.
 | What did this green run do | the line `Say what the release did` prints | the version cut, or the step that left it to a newer push |
 | Why did a run on a moved branch cut nothing | the run's notice | the branch and the release tags on `origin` |
 | Why did a Go release pass after a GitHub 5xx in its log | the `semrel` step's four attempts | the tags on `origin` before each retry |
+| Why did a Python release pass after a GitHub 5xx in its log | the `release` step's three retries | the tag the failed attempt made in the checkout |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
@@ -323,15 +324,27 @@ A failed gate throws away the build that ran beside it. The artifact lasts a
 day. After that, re-run all the jobs rather than the failed ones, so `build`
 keeps the files again.
 
-## A Go release retries a GitHub 5xx inside the run before it fails
+## A release retries a GitHub 5xx inside the run before it fails
 
 `go-semantic-release.yml` runs semantic-release up to four times, 15, 30 and
 60 seconds apart, because semantic-release retries none of its own calls.
 GitHub can refuse the release after an attempt has pushed its tag. The next
 attempt then finds that tag and cuts nothing. The workflow creates the tag's
-release, as a re-run would. Its own reads and writes to GitHub retry a 5xx too.
-goreleaser retries GitHub's 5xx itself. When GitHub keeps failing past those
-retries, the run fails. Re-running it then finishes the release.
+release, as a re-run would. goreleaser retries GitHub's 5xx itself.
+
+`python-semantic-release.yml` retries up to three times, 15, 30 and 60 seconds
+apart, once python-semantic-release has made its tag and then failed.
+python-semantic-release retries almost no 5xx, and none on a push. It commits
+and tags in the checkout before it pushes either, so a failed attempt can
+leave both there and nothing on the remote. Each retry pushes the version
+commit and the tag itself, then runs python-semantic-release again. That run
+finds the tag and cuts nothing, and the workflow creates the tag's release. A
+failure before the tag is the project's own, such as its build command, and
+fails the run at once.
+
+Both workflows' own reads and writes to GitHub retry a 5xx too. When GitHub
+keeps failing past those retries, the run fails. Re-running it then finishes
+the release.
 
 ## A failed release is finished by re-running it
 

@@ -27,9 +27,10 @@ on:
     outputs:
       released:
         description: >-
-          "true" when a version was cut. Also "true" on a re-run of a run that
-          cut one, so a publish that failed runs again. "false" when this run
-          left the release to a newer push.
+          "true" when a version was cut, at the first attempt or after a retry
+          inside the run. Also "true" on a re-run of a run that cut one, so a
+          publish that failed runs again. "false" when this run left the
+          release to a newer push.
         value: ${{ jobs.release.outputs.released }}
       version:
         description: The version cut, with no leading v.
@@ -187,6 +188,21 @@ jobs:
       #
       # Without --no-commit it pushes the branch before the tag, even with
       # nothing to commit. A branch that has moved on refuses that push.
+      #
+      # python-semantic-release retries almost no 5xx, and none on a push or a
+      # POST. It commits and tags in this checkout, pushes the branch, pushes
+      # the tag, then creates the release, and GitHub can fail any of the
+      # three. It names its tag in GITHUB_OUTPUT even when it fails. Run again
+      # in this checkout, it finds that tag here and reports the version as
+      # already released, whether or not origin holds the tag. So each retry
+      # first pushes the commit and the tag itself, through the token that
+      # actions/checkout left on origin. Both pushes change nothing where
+      # origin holds them already. The second run then exits 0 with released
+      # false, and the finish step creates the release or finds it.
+      #
+      # A failure that left no tag came before the first call to GitHub: the
+      # caller's table, or its build command. No retry fixes those, so the
+      # step fails at once.
       - name: Cut the release
         id: release
         if: ${{ steps.tip.outputs.superseded != 'true' }}
@@ -206,17 +222,50 @@ jobs:
           if [ "$VERSION_COMMIT" != true ]; then
             version_options+=(--no-commit)
           fi
-          "$UV" tool run --python '>=3.11' --from python-semantic-release==9.21.2 \
-            semantic-release "${root_options[@]}" version "${version_options[@]}"
+          release() {
+            "$UV" tool run --python '>=3.11' --from python-semantic-release==9.21.2 \
+              semantic-release "${root_options[@]}" version "${version_options[@]}"
+          }
+          status=0
+          release || status=$?
+          [ "$status" != 0 ] || exit 0
+
+          tag=$(sed -n 's/^tag=//p' "$GITHUB_OUTPUT" | tail -n 1)
+          if [ -z "$tag" ] || ! git rev-parse --quiet --verify "refs/tags/${tag}" >/dev/null; then
+            exit "$status"
+          fi
+          echo "::warning::python-semantic-release exited ${status} after tagging ${tag}"
+          for delay in 15 30 60; do
+            sleep "$delay"
+            if [ "$VERSION_COMMIT" = true ] && ! git push origin "HEAD:${GITHUB_REF}"; then
+              echo "::warning::pushing the version commit for ${tag} failed"
+              continue
+            fi
+            if ! git push origin "refs/tags/${tag}"; then
+              echo "::warning::pushing ${tag} failed"
+              continue
+            fi
+            status=0
+            release || status=$?
+            [ "$status" != 0 ] || exit 0
+            echo "::warning::python-semantic-release exited ${status} with ${tag} on origin"
+          done
+          echo "::error::python-semantic-release failed, and so did each of the 3 retries after it"
+          exit 1
 
       # python-semantic-release pushes the tag, then creates the release. When
-      # creating the release fails, a re-run checks out this run's commit
-      # again. The tag sits on that commit or on the version commit after it.
-      # python-semantic-release then prints that the version "has already been
-      # released", exits 0, and sets its released output to false. So a tag at
-      # or after this run's commit with no release is that earlier attempt's,
-      # and this step creates its release. An older release's tag sits behind
-      # this commit, and is left alone.
+      # creating the release fails, the release step's retry runs it again, and
+      # so does a re-run, which checks out this run's commit. The tag sits on
+      # that commit or on the version commit after it. python-semantic-release
+      # then prints that the version "has already been released", exits 0, and
+      # sets its released output to false. So a tag at or after this run's
+      # commit with no release is that earlier attempt's, and this step
+      # creates its release. An older release's tag sits behind this commit,
+      # and is left alone.
+      #
+      # GitHub can answer 5xx after it has created the release, and a second
+      # POST then fails as a duplicate. So before each retry of the POST, this
+      # step reads the release again, and finding one ends the retries.
       #
       # Where that tag's release exists, a job after it may still have failed,
       # such as the publish. So this step reports the release as cut, and the
@@ -243,8 +292,11 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" "refs/tags/${TAG}" || exit 0
 
           releases="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases"
-          status=$(curl -sS -o /dev/null -w '%{http_code}' \
-            -H "Authorization: Bearer ${GH_TOKEN}" "${releases}/tags/${TAG}")
+          lookup() {
+            curl -sS --retry 5 --retry-delay 20 -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" "${releases}/tags/${TAG}"
+          }
+          status=$(lookup)
           case "$status" in
             200)
               echo "::notice::an earlier attempt cut ${TAG}, so the jobs after the release run again"
@@ -272,12 +324,27 @@ jobs:
             fi
           fi
 
-          jq -n --arg tag "$TAG" --argjson prerelease "${PRERELEASE:-false}" \
+          payload=$(jq -n --arg tag "$TAG" --argjson prerelease "${PRERELEASE:-false}" \
             --arg make_latest "$make_latest" \
             '{tag_name: $tag, name: $tag, prerelease: $prerelease, make_latest: $make_latest,
-              generate_release_notes: true}' |
-            curl -fsS -o /dev/null -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H 'Accept: application/vnd.github+json' --data @- "$releases"
+              generate_release_notes: true}')
+          attempts=4
+          delay=15
+          for attempt in $(seq 1 "$attempts"); do
+            if [ "$attempt" -gt 1 ]; then
+              sleep "$delay"
+              delay=$((delay * 2))
+              [ "$(lookup)" != 200 ] || break
+            fi
+            if curl -fsS -o /dev/null -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H 'Accept: application/vnd.github+json' --data "$payload" "$releases"; then
+              break
+            fi
+            if [ "$attempt" = "$attempts" ]; then
+              echo "::error::GitHub refused all ${attempts} attempts to create the release for ${TAG}"
+              exit 1
+            fi
+          done
           echo "::notice::created the release for ${TAG}, which an earlier attempt pushed"
           echo "released=true" >>"$GITHUB_OUTPUT"
 

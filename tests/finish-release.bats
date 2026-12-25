@@ -110,12 +110,13 @@ POST /repos/owner/demo/releases Bearer test-token"
   assert_output "released=true"
 }
 
-@test "python: a lookup GitHub cannot answer fails the step and creates nothing" {
+# A 5xx is retried for minutes before it fails, so this refuses the lookup.
+@test "python: a lookup GitHub refuses fails the step and creates nothing" {
   annotated_tag "$REPO" v0.1.0 "$SECOND"
-  echo 500 >"$API_STATE/lookup-status"
+  echo 403 >"$API_STATE/lookup-status"
   run python_finish "$FIRST" v0.1.0 0.1.0 false
   assert_failure
-  assert_output --partial "looking up the release for v0.1.0 returned HTTP 500"
+  assert_output --partial "looking up the release for v0.1.0 returned HTTP 403"
 
   assert [ ! -e "$API_STATE/created" ]
 }
