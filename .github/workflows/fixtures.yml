@@ -254,12 +254,53 @@ jobs:
       driver: docker-container
       upload-image: true
 
+  # A caller's earlier job hands the build a file through context-artifact.
+  # This one replaces the context's suffix.txt, so the image prints the
+  # artifact's words only where the download landed in the context. ref names
+  # the run's own commit, which a caller naming a tag checks out the same way.
+  image-build-context-artifact:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Write the suffix the build takes from the artifact
+        run: |
+          mkdir -p "$RUNNER_TEMP/context-artifact"
+          echo "from the caller's artifact" > "$RUNNER_TEMP/context-artifact/suffix.txt"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-build-context-artifact-${{ github.run_id }}
+          path: ${{ runner.temp }}/context-artifact/suffix.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  image-build-from-artifact-docker:
+    needs: image-build-context-artifact
+    uses: ./.github/workflows/image-build.yml
+    permissions:
+      contents: read
+      packages: read
+    with:
+      image: ghcr.io/${{ github.repository }}/image-build-fixture
+      tags: type=raw,value=${{ github.run_id }}-from-artifact
+      cache-ref: ghcr.io/${{ github.repository }}/image-build-fixture:buildcache-${{ github.run_id }}-from-artifact
+      ref: ${{ github.sha }}
+      context: tests/fixtures/image
+      context-artifact: image-build-context-artifact-${{ github.run_id }}
+      file: tests/fixtures/image/Dockerfile
+      target: fixture
+      build-args: GREETING=hello
+      runs-on: '"ubuntu-26.04"'
+      driver: docker
+      upload-image: true
+      github-token-secret: true
+
   image-build-run:
     needs:
       - image-build-publish-docker
       - image-build-rebuild-docker
       - image-build-publish-docker-container
       - image-build-rebuild-docker-container
+      - image-build-from-artifact-docker
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/download-artifact@v8
@@ -271,6 +312,11 @@ jobs:
         with:
           name: ${{ needs.image-build-rebuild-docker-container.outputs.artifact }}
           path: ${{ runner.temp }}/docker-container
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.image-build-from-artifact-docker.outputs.artifact }}
+          path: ${{ runner.temp }}/from-artifact
 
       - name: Check each publish named a digest, then load each rebuild's image and run it
         env:
@@ -295,6 +341,14 @@ jobs:
             fi
             echo "the $driver driver's image printed: $got"
           done
+          docker load -i "$RUNNER_TEMP/from-artifact/image.tar"
+          got=$(docker run --rm "$IMAGE:$RUN_ID-from-artifact")
+          want="hello from the caller's artifact"
+          if [ "$got" != "$want" ]; then
+            echo "::error::the context-artifact build printed '${got}', where '${want}' was expected"
+            exit 1
+          fi
+          echo "the context-artifact build printed: $got"
 
   # Each run adds its images and caches to the package, so each run removes
   # the versions over a day old. A run still in flight has nothing that old.

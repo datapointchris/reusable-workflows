@@ -435,7 +435,9 @@ arrives as JSON.
 | `runs-on` | required | The runner, as JSON. |
 | `push` | `false` | Push the image and write the cache. Where false, the build keeps no image unless `upload-image` is set. |
 | `upload-image` | `false` | Where `push` is false, upload the image as `image.tar`, an OCI tarball, into the `artifact` output's artifact. |
+| `ref` | the run's commit | The branch, tag or commit to check out and build. |
 | `context` | `.` | The build context, in the caller's checkout. |
+| `context-artifact` | none | An artifact of the caller's run, downloaded into the build context first. It keeps no file modes, so the Dockerfile sets an executable's mode. |
 | `file` | the context's `Dockerfile` | The Dockerfile, from the checkout's root. |
 | `target` | the last stage | The stage to build. |
 | `platforms` | `linux/amd64` | The platforms, separated by commas. |
@@ -736,8 +738,9 @@ run's whole artifact listing, and fails where a copy is still there.
 `image-build.yml` builds an image twice on each buildx driver, on GitHub-hosted
 runners. The first call pushes it and its cache to ghcr.io. The second, on a
 fresh runner, reads that cache without a secret that every `RUN` needs, so it
-passes only where each step came from the cache. A following job loads the
-second call's artifact and runs the image. The bats suite runs the step that
+passes only where each step came from the cache. A third call names `ref` and
+takes `suffix.txt` from a `context-artifact`. A following job loads each
+artifact and runs each image. The bats suite runs the step that
 reads OpenBao through the login script, against a stand-in.
 
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,

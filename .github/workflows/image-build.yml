@@ -46,10 +46,24 @@ on:
           allowance, so a build that only checks the Dockerfile leaves it off.
         type: boolean
         default: false
+      ref:
+        description: >-
+          The branch, tag or commit to check out and build, such as the tag a
+          release cut. Empty builds the run's own commit.
+        type: string
+        default: ""
       context:
         description: The build context, a path in the caller's checkout.
         type: string
         default: "."
+      context-artifact:
+        description: >-
+          An artifact of the caller's run, downloaded into the build context
+          before the build, such as a binary an earlier job built. An artifact
+          keeps no file modes, so a Dockerfile that copies an executable from
+          it sets the mode itself. Empty downloads none.
+        type: string
+        default: ""
       file:
         description: >-
           The Dockerfile, a path from the checkout's root. Empty takes the
@@ -251,7 +265,15 @@ jobs:
       # would carry it into the image.
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
+
+      - name: Download the caller's artifact into the build context
+        if: inputs.context-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.context-artifact }}
+          path: ${{ inputs.context }}
 
       # SHA-pinned because they are third-party, the major tag moves, and the
       # login action is handed a token that may push.

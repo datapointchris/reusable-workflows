@@ -22,7 +22,7 @@ README says what each one does and what a caller writes.
   fixtures.yml`, so this repository's own `validate.yml` runs never vouch for
   those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
   on each buildx driver, pushing to a fixture package on ghcr.io, which it
-  prunes. On a branch it also runs both `finish` steps and the staged `upload`
+  prunes. A third call checks `ref` and `context-artifact`. On a branch it also runs both `finish` steps and the staged `upload`
   step against GitHub itself, through `tests/finish-release-against-github.sh`,
   on scratch tags it deletes. That job waits for `validate-stacks`, whose
   cancel jobs would stop it mid-write. Once that job passes, or on main where
