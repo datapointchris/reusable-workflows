@@ -1,7 +1,7 @@
 # reusable-workflows
 
-The release, image and deploy jobs every repository needs, written once and
-called with `uses:`. Five workflows ship:
+The release, validation, image and deploy jobs every repository needs, written
+once and called with `uses:`. Six workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -13,6 +13,10 @@ called with `uses:`. Five workflows ship:
   only a tag calls it too. On request it builds Go binaries and primes the Go
   module proxy. Called in stages, it builds them beside the caller's gate and
   publishes only once the gate passes.
+- `validate-stacks.yml` runs a repository's CI from the stacks, components and
+  hooks its `validate.yml` passes in: one job per stack, the pre-commit hooks,
+  and a scan for findings the change adds. forge renders it from the same
+  blocks it renders each repository's own `validate.yml` from.
 - `image-build.yml` builds a Docker image with buildx. A publishing call
   pushes it and writes its layer cache to the registry. Any other call reads
   that cache, and can hand the image to the caller's next job as an artifact.
@@ -103,6 +107,8 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a Go release pass after a GitHub 5xx in its log | the `semrel` step's four attempts | the tags on `origin` before each retry |
 | Why did a Python release pass after a GitHub 5xx in its log | the `release` step's three retries | the tag the failed attempt made in the checkout |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
+| Which checks does this repository's CI run | `validate-stacks.yml` | `stacks`, `components` and `hooks` from the caller's `validate.yml` |
+| Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the caller's passed runs on that tree, found by `caller-workflow-file` |
 | How does an image build on a runner that refuses a privileged container | `image-build.yml` on the `docker` driver | the runner's own Docker daemon |
 | Why does an image build on an empty runner take its layers from the cache | `image-build.yml`'s `cache-ref` | the cache the last push wrote |
 | How does the next job run an image that was not pushed | `image-build.yml`'s `upload-image`, then its `artifact` output | `image.tar` in that artifact |
@@ -119,18 +125,24 @@ The called jobs run on the caller's runners, against the caller's checkout.
   or tag. Grant that scope and nothing else. A job asking for a scope the
   caller does not grant fails before it starts. `python-publish.yml` only reads
   the repository, so its calling job grants nothing beyond `contents: read`.
+  `validate-stacks.yml`'s calling job grants `contents: read` and
+  `actions: write`. Its cancel jobs cancel the run once a job fails, and
+  `already-passed` reads earlier runs.
   `image-build.yml` asks for no scope, so its job holds what the call grants.
   Its section says which scope a push, a private pull and an OpenBao read each
   need.
+
 - **The `concurrency` group**, at the top of the calling workflow. There it
-  covers the publish job beside the release as well.
+  covers the publish job beside the release as well. `validate-stacks.yml` is
+  the exception: it carries its own group, so its caller carries none.
 - **The gate.** `needs:` on the calling job is what keeps an untested commit
   from being released.
 - **The runner.** The `runs-on` input takes JSON, so a self-hosted pool is
   named by its labels: `runs-on: '["self-hosted","<label>"]'` under `with:`. A
   single label is a JSON string inside the YAML one, quotes included, the way
   the input's `default` writes it. That default is a GitHub-hosted Ubuntu
-  runner.
+  runner. `validate-stacks.yml` takes the same JSON in `runs-on`, with no
+  default.
 
 Caller-level `env` does not reach a called workflow. Everything a workflow
 takes from the caller arrives as an input.
@@ -338,6 +350,64 @@ stages, only the publish waits:
 A failed gate throws away the build that ran beside it. The artifact lasts a
 day. After that, re-run all the jobs rather than the failed ones, so `build`
 keeps the files again.
+
+## `validate-stacks.yml` — a repository's CI, run from the facts its `validate.yml` passes in
+
+```yaml
+# .github/workflows/validate.yml
+name: CI
+# already-passed reads the sha a pull request's run tested from its title
+run-name: ${{ github.event_name == 'pull_request' && format('{0} (tests {1})', github.event.pull_request.title, github.sha) || '' }}
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_call:                     # a release calls it as its gate
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    uses: datapointchris/reusable-workflows/.github/workflows/validate-stacks.yml@v1
+    permissions:
+      actions: write                 # the cancel jobs; already-passed reads runs
+      contents: read
+    with:
+      stacks: '["go", "docker"]'
+      components: '{"go": [{"dir": "api"}, {"dir": "worker"}]}'
+      hooks: '["check-yaml", "gofumpt", "golangci-lint"]'
+      runs-on: '["ubuntu-26.04"]'
+```
+
+Each input is a string, because a called workflow takes no list. So every list
+arrives as JSON.
+
+- **`caller-workflow-file` names the caller's own file, `validate.yml` by
+  default.** The concurrency group and `already-passed` both find the caller's
+  runs by that name. A caller whose pull request runs are not these jobs, such
+  as this repository's fixtures, names its own file.
+- **The `run-name` records what a pull request's run tested.** That run checks
+  out the pull request merged into its base. `already-passed` reads that
+  merge's sha from the end of the run's title. Without it, a push to main runs
+  every job again.
+- **Each stack's job is a matrix over that stack's components.** A component's
+  job keeps the name a repository's own `validate.yml` gives it, such as
+  `Go tests and vulnerabilities in api`.
+- **docker runs no job.** In the hooks job, it installs Docker Compose for the
+  hooks that parse compose files.
+- **The hooks job runs every hook in one step**, each in a log group of its
+  own. A failed hook gets an annotation naming it. The tflint hooks run in a
+  second step, the only one with `GITHUB_TOKEN` in its environment. The
+  checkout still keeps the job's token in `.git/config` for every step.
+- **A component's own `runs-on` replaces the input for that component's
+  jobs.** `hooks-runs-on` names the labels for the jobs that start no
+  container: `already-passed`, the hooks job, `added-findings` and each cancel
+  job.
+- **A repository's custom jobs stay in its own `validate.yml`.** No input
+  carries them.
+- **Every Go build runs with `GOFLAGS=-trimpath`**, so a build cache restored
+  on another runner finds the same keys.
 
 ## `image-build.yml` — an image built on the runner's own Docker daemon, its layers cached in the registry
 
@@ -714,7 +784,9 @@ is cut. The Python workflow computes a release without writing one. The Go
 workflow builds a goreleaser snapshot. On a branch, both finish steps also
 create a release on GitHub itself, on scratch tags the run deletes.
 `python-publish.yml`'s build and upload steps run in the bats suite, against a
-local pypiserver that already holds part of the release. `webapp-deploy.yml`
+local pypiserver that already holds part of the release. `validate-stacks.yml`
+runs against `tests/fixtures/validate-stacks`, one project for each stack with
+a job. Every one of its jobs runs on `main` as on a branch. `webapp-deploy.yml`
 pushes a fixture's deploy directory to ghcr.io twice, and its redeploy steps
 run in the bats suite against a stub of the Actions API and the webhook.
 

@@ -61,13 +61,37 @@ jobs:
       directory: tests/fixtures/go
       version: 0.0.0-fixture
 
+  # validate-stacks.yml with every stack that runs a job, each against its
+  # fixture. The hooks job sets up go, vue and terraform, and runs two of this
+  # repository's own hooks. This workflow names itself as the caller. No pull
+  # request runs it, so no earlier run vouches for a tree, and every job runs
+  # on main as on a branch.
+  validate-stacks:
+    uses: ./.github/workflows/validate-stacks.yml
+    permissions:
+      actions: write
+      contents: read
+    with:
+      stacks: '["python", "go", "rust", "vue", "terraform"]'
+      components: >-
+        {"python": [{"dir": "tests/fixtures/validate-stacks/python", "uv-python": "3.13"}],
+        "go": [{"dir": "tests/fixtures/validate-stacks/go"}],
+        "rust": [{"dir": "tests/fixtures/validate-stacks/rust"}],
+        "vue": [{"dir": "tests/fixtures/validate-stacks/vue"}],
+        "terraform": [{"dir": "tests/fixtures/validate-stacks/terraform"}]}
+      hooks: '["check-yaml", "end-of-file-fixer"]'
+      uv-python: "3.13"
+      runs-on: '["ubuntu-26.04"]'
+      caller-workflow-file: fixtures.yml
+
   # noop and dry skip both finish steps. The bats suite answers their requests
   # from a stub that accepts any body. This job sends them to GitHub itself, on
   # scratch tags it deletes on exit, and uploads what staged-build kept to the
   # Go one. It runs only on a branch, so main's release run writes nothing
-  # before it cuts a version.
+  # before it cuts a version. It waits for validate-stacks, whose cancel jobs
+  # would otherwise stop it between creating a scratch release and deleting it.
   finish-against-github:
-    needs: staged-build
+    needs: [staged-build, validate-stacks]
     if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-26.04
     permissions:

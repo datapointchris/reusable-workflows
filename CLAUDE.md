@@ -9,14 +9,26 @@ README says what each one does and what a caller writes.
 - `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
   `go-semantic-release.yml`, `image-build.yml` and `webapp-deploy.yml` are the
   product. Each carries its inputs and outputs under `on.workflow_call`.
+- `.github/workflows/validate-stacks.yml` is the product too, and forge renders
+  it whole. `forge repos plan shared-validate` exits 1 where the committed file
+  differs from forge's render, and `forge repos apply shared-validate` rewrites
+  it. A hand edit is lost on the next apply, so a change goes into forge's CI
+  blocks.
 - `.github/workflows/fixtures.yml` runs both release workflows against
-  `tests/fixtures/`, and the Go one's `stage: build`. On a branch it also runs
-  both `finish` steps and the staged `upload` step against GitHub itself,
-  through `tests/finish-release-against-github.sh`, on scratch tags it deletes.
-  It builds `tests/fixtures/image` through `image-build.yml` twice on each
-  buildx driver, pushing to a fixture package on ghcr.io, which it prunes.
-  It pushes `tests/fixtures/webapp`'s deploy directory to ghcr.io through
-  `webapp-deploy.yml`, and prunes the packages that leaves.
+  `tests/fixtures/`, and the Go one's `stage: build`. It calls
+  `validate-stacks.yml` once with every stack that has a job, against
+  `tests/fixtures/validate-stacks/`. It passes `caller-workflow-file:
+  fixtures.yml`, so this repository's own `validate.yml` runs never vouch for
+  those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
+  on each buildx driver, pushing to a fixture package on ghcr.io, which it
+  prunes. It pushes `tests/fixtures/webapp`'s deploy directory to ghcr.io
+  through `webapp-deploy.yml`, and prunes the packages that leaves. On a branch
+  it also runs both `finish` steps and the staged `upload` step against GitHub
+  itself, through `tests/finish-release-against-github.sh`, on scratch tags it
+  deletes. That job waits for `validate-stacks`, whose cancel jobs would stop
+  it mid-write.
+- forge's tests cover `validate-stacks.yml`'s `already-passed` step against
+  recorded API payloads, so this repository holds no bats suite for it.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
   step id. They run against scratch repositories, a bare repository standing
   in for `origin`, `tests/github-api-stub.py`, `tests/openbao-stub.py`, and a
@@ -42,9 +54,11 @@ on their next run.
   nothing.
 - **A job's `permissions` can only narrow what the caller grants.** Asking for
   a scope the callers do not grant fails every caller's run before a job
-  starts. The README tells a release's callers to grant `contents: write` and
-  nothing else. `image-build.yml` asks for no scope, so its job holds what the
-  call grants, and a scope added to it would fail every call that lacks it.
+  starts. The README tells a release workflow's callers to grant
+  `contents: write` and nothing else, and `validate-stacks.yml`'s callers to
+  grant `contents: read` and `actions: write`. `image-build.yml` asks for no
+  scope, so its job holds what the call grants, and a scope added to it would
+  fail every call that lacks it.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
 - **`image-build.yml` and `webapp-deploy.yml` fetch `release/with-openbao-login`
