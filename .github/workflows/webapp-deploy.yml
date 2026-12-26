@@ -94,14 +94,13 @@ on:
           such as release.yml. The payload names it as the run's path.
         type: string
         default: release.yml
-      jobs-that-built-the-release:
+      jobs-the-receiver-also-requires:
         description: >-
           redeploy: a JSON array of job names, as the Actions jobs API names
-          them. Where set and this commit's run succeeded, redeploy sends the
-          newest finished run on its branch, numbered at or below it, in which
-          each named job succeeded. A run that skipped them, because its push
-          changed nothing they read, kept the release that run built. Empty
-          sends this commit's run as it is.
+          them, that the deploy receiver requires beside the deploy job, such
+          as a browser test. Where this commit's run succeeded, redeploy sends
+          the newest finished run on its branch, numbered at or below it, in
+          which the deploy job and each named job succeeded.
         type: string
         default: "[]"
     secrets:
@@ -134,6 +133,9 @@ on:
 jobs:
   # A mode other than redeploy runs this job, so a misspelt mode fails here
   # rather than skipping both jobs green.
+  #
+  # Receivers and the redeploy walk find this job by its name, so renaming it
+  # breaks every caller. The redeploy job's DEPLOY_JOB_NAME holds it too.
   deploy:
     name: Push the deploy directory
     if: inputs.mode != 'redeploy'
@@ -256,12 +258,29 @@ jobs:
           AUTH=$auth jq '.auths["ghcr.io"].auth = env.AUTH' "$config" > "$config.new"
           mv "$config.new" "$config"
 
-      # One OpenBao login reads the registry password, then the token is
-      # revoked. BAO_ADDR comes from the runner's environment, and BAO_CACERT
-      # too where the system trust lacks OpenBao's CA. Each value is masked
-      # before anything could print it, and none reaches an argv.
+      # The login is this repository's release/with-openbao-login, a copy of
+      # the one script every job logs in to OpenBao through. It is read at the
+      # commit this workflow runs from, into the job's temporary directory.
+      - name: Fetch the OpenBao login at this workflow's commit
+        if: steps.plan.outputs.login == 'openbao'
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ -z "$WORKFLOW_REPOSITORY" ] || [ -z "$WORKFLOW_SHA" ]; then
+            echo "::error::the job context names no workflow repository or commit, so there is no login script to fetch"
+            exit 1
+          fi
+          curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 -o "$RUNNER_TEMP/with-openbao-login" \
+            "https://raw.githubusercontent.com/$WORKFLOW_REPOSITORY/$WORKFLOW_SHA/release/with-openbao-login"
+          chmod 700 "$RUNNER_TEMP/with-openbao-login"
+
+      # One login as the caller's role reads the registry password, masks it,
+      # and revokes its token when the writer ends. BAO_ADDR comes from the
+      # runner's environment, and BAO_CACERT too where the system trust lacks
+      # OpenBao's CA. The writer reads the password from its environment, so
+      # it reaches no argv.
       - name: Log in to the registry with a password from OpenBao
-        id: openbao
         if: steps.plan.outputs.login == 'openbao'
         env:
           OPENBAO_ROLE: ${{ inputs.openbao-role }}
@@ -269,83 +288,20 @@ jobs:
           REGISTRY_USERNAME: ${{ inputs.registry-username }}
           REGISTRY_PASSWORD_LOCATION: ${{ inputs.openbao-registry-password }}
         run: |
-          set -u
+          write_login=$(
+            cat << 'WRITER'
+          set -euo pipefail
           umask 077
-          if [ -z "${BAO_ADDR:-}" ]; then
-            echo "::error::BAO_ADDR is unset in the runner's environment, so there is no OpenBao to log in to"
-            exit 1
-          fi
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-            echo "::error::the calling job grants no id-token: write, so GitHub mints no token for OpenBao"
-            exit 1
-          fi
-
-          # A host that drops packets fails the call here rather than at the
-          # job's limit. An HTTP error keeps its body, which says whether the
-          # role or the policy refused.
-          bounded_curl() {
-            curl -sS --connect-timeout 10 --max-time 30 --fail-with-body "$@"
-          }
-          trust=()
-          [ -z "${BAO_CACERT:-}" ] || trust=(--cacert "$BAO_CACERT")
-
-          # A workflow command ends at its line, so a multi-line value is
-          # masked a line at a time. The runner unescapes %, so it is escaped.
-          mask() {
-            local line
-            while IFS= read -r line; do
-              line=${line%$'\r'}
-              [ -n "$line" ] || continue
-              printf '::add-mask::%s\n' "${line//%/%25}"
-            done <<< "$1"
-          }
-
-          headers="$RUNNER_TEMP/webapp-deploy-openbao-headers"
-          token=''
-          revoke() {
-            if [ -n "$token" ] &&
-              ! bounded_curl "${trust[@]}" -o /dev/null -X POST -H @"$headers" "$BAO_ADDR/v1/auth/token/revoke-self"; then
-              echo "::warning::the OpenBao token for role $OPENBAO_ROLE was not revoked, and lives until its TTL"
-            fi
-            rm -f "$headers"
-          }
-          trap revoke EXIT
-
-          printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$headers"
-          if ! answer=$(bounded_curl -H @"$headers" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=openbao"); then
-            echo "::error::GitHub minted no OIDC token for audience openbao: $answer"
-            exit 1
-          fi
-          jwt=$(jq -er .value <<< "$answer")
-          mask "$jwt"
-
-          if ! answer=$(JWT=$jwt jq -n '{role: env.OPENBAO_ROLE, jwt: env.JWT}' |
-            bounded_curl "${trust[@]}" --data @- "$BAO_ADDR/v1/auth/github-actions/login"); then
-            echo "::error::OpenBao refused role $OPENBAO_ROLE on auth/github-actions: $answer"
-            exit 1
-          fi
-          token=$(jq -er .auth.client_token <<< "$answer")
-          mask "$token"
-          printf 'X-Vault-Token: %s\n' "$token" > "$headers"
-
-          path=${REGISTRY_PASSWORD_LOCATION%%#*}
-          field=${REGISTRY_PASSWORD_LOCATION#*#}
-          if ! answer=$(bounded_curl "${trust[@]}" -H @"$headers" "$BAO_ADDR/v1/$path"); then
-            echo "::error::OpenBao did not read $path as role $OPENBAO_ROLE: $answer"
-            exit 1
-          fi
-          if ! password=$(FIELD=$field jq -er '.data.data[env.FIELD] | strings' <<< "$answer"); then
-            echo "::error::$path holds no field $field"
-            exit 1
-          fi
-          mask "$password"
-
-          auth=$(printf '%s:%s' "$REGISTRY_USERNAME" "$password" | base64 -w0)
-          mask "$auth"
+          auth=$(printf '%s:%s' "$REGISTRY_USERNAME" "$REGISTRY_PASSWORD" | base64 -w0)
+          printf '::add-mask::%s\n' "$auth"
           config="$DOCKER_CONFIG/config.json"
           AUTH=$auth jq '.auths[env.REGISTRY].auth = env.AUTH' "$config" > "$config.new"
           mv "$config.new" "$config"
           echo "Logged in to $REGISTRY as $REGISTRY_USERNAME"
+          WRITER
+          )
+          "$RUNNER_TEMP/with-openbao-login" --role "$OPENBAO_ROLE" \
+            --secret "REGISTRY_PASSWORD=$REGISTRY_PASSWORD_LOCATION" -- bash -c "$write_login"
 
       # A published version is never replaced, so a re-run reads what the first
       # run pushed and accepts it only where it holds these bytes. Only "not
@@ -498,7 +454,7 @@ jobs:
           WEBHOOK_URL: ${{ inputs.webhook-url }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
-          BUILT_BY: ${{ inputs.jobs-that-built-the-release }}
+          ALSO_REQUIRED: ${{ inputs.jobs-the-receiver-also-requires }}
         run: |
           failed=false
           fail() {
@@ -508,17 +464,25 @@ jobs:
           [[ $WEBHOOK_URL =~ ^https?://[^[:space:]]+$ ]] || fail "webhook-url is '$WEBHOOK_URL', where the receiver's URL was expected"
           [ -n "$WEBHOOK_SECRET" ] || fail "the calling job passes no WEBHOOK_SECRET, so the payload cannot be signed"
           [[ $RELEASE_WORKFLOW =~ ^[A-Za-z0-9_.-]+\.ya?ml$ ]] || fail "release-workflow is '$RELEASE_WORKFLOW', where a workflow file name was expected"
-          jq -e 'type == "array" and all(.[]; type == "string")' <<< "$BUILT_BY" > /dev/null 2>&1 ||
-            fail "jobs-that-built-the-release is not a JSON array of job names"
+          jq -e 'type == "array" and all(.[]; type == "string")' <<< "$ALSO_REQUIRED" > /dev/null 2>&1 ||
+            fail "jobs-the-receiver-also-requires is not a JSON array of job names"
           [ "$failed" = false ] || exit 1
 
-      # The token reaches curl on stdin, never on its command line.
+      # A run whose push changed nothing the images read skips the deploy job,
+      # and the host keeps the release an earlier run built. So where this
+      # commit's run succeeded, the walk goes back to the newest run that
+      # pushed a deploy directory. A failed run is sent as it is. The token
+      # reaches curl on stdin, never on its command line.
       - name: Find this commit's newest finished release run
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
-          BUILT_BY: ${{ inputs.jobs-that-built-the-release }}
+          ALSO_REQUIRED: ${{ inputs.jobs-the-receiver-also-requires }}
+          # The deploy job's name. The jobs API lists that job of a call as
+          # <calling job's name> / <this name>. A run from before the caller
+          # switched to this workflow lists it under this name alone.
+          DEPLOY_JOB_NAME: Push the deploy directory
         run: |
           die() {
             echo "::error::$1"
@@ -537,9 +501,10 @@ jobs:
           [ -n "$run" ] || die "$GITHUB_SHA has no finished $RELEASE_WORKFLOW run, so it has no release to deploy again"
           echo "This commit's newest finished $RELEASE_WORKFLOW run: $run"
 
-          # The walk reads at most 30 runs' jobs. A run that skipped, failed or
-          # cancelled a named job deployed nothing, so the walk goes on past it.
-          if [ "$(jq length <<< "$BUILT_BY")" -gt 0 ] && [ "$(jq -r .conclusion <<< "$run")" = success ]; then
+          # The walk reads at most 30 runs' jobs. A receiver deploys nothing
+          # from a run that skipped, failed or cancelled the deploy job or a
+          # job in jobs-the-receiver-also-requires, so the walk goes on past it.
+          if [ "$(jq -r .conclusion <<< "$run")" = success ]; then
             number=$(jq -r .run_number <<< "$run")
             branch=$(jq -r .head_branch <<< "$run")
             branch_query=$(jq -rn --arg branch "$branch" '$branch | @uri')
@@ -553,22 +518,24 @@ jobs:
               while IFS= read -r candidate; do
                 [ -n "$candidate" ] || continue
                 [ "$read_runs" -lt 30 ] ||
-                  die "none of the 30 newest finished $RELEASE_WORKFLOW runs on $branch, up to run number $number, succeeded in each job in jobs-that-built-the-release"
+                  die "none of the 30 newest finished $RELEASE_WORKFLOW runs on $branch, up to run number $number, succeeded in '$DEPLOY_JOB_NAME' and each job in jobs-the-receiver-also-requires"
                 read_runs=$((read_runs + 1))
                 id=$(jq -r .id <<< "$candidate")
                 jobs=$(api "actions/runs/$id/jobs?filter=latest&per_page=100") || die "the jobs of run $id went unread"
-                if jq -e --argjson names "$BUILT_BY" \
-                  '[$names[] as $name | [.jobs[] | select(.name == $name)] | length == 1 and .[0].conclusion == "success"] | all' <<< "$jobs" > /dev/null; then
+                if jq -e --arg deploy "$DEPLOY_JOB_NAME" --argjson names "$ALSO_REQUIRED" '
+                  any(.jobs[]; (.name == $deploy or (.name | endswith(" / " + $deploy))) and .conclusion == "success")
+                  and ([$names[] as $name | [.jobs[] | select(.name == $name)] | length == 1 and .[0].conclusion == "success"] | all)' \
+                  <<< "$jobs" > /dev/null; then
                   found=$candidate
                   break
                 fi
-                echo "Run $id did not succeed in each job in jobs-that-built-the-release, so the walk goes on past it"
+                echo "Run $id did not succeed in '$DEPLOY_JOB_NAME' and each job in jobs-the-receiver-also-requires, so the walk goes on past it"
               done <<< "$candidates"
               [ -z "$found" ] || break
               [ "$(jq '.workflow_runs | length' <<< "$body")" -ge 100 ] || break
             done
             [ -n "$found" ] ||
-              die "no finished $RELEASE_WORKFLOW run on $branch, up to run number $number, succeeded in each job in jobs-that-built-the-release"
+              die "no finished $RELEASE_WORKFLOW run on $branch, up to run number $number, succeeded in '$DEPLOY_JOB_NAME' and each job in jobs-the-receiver-also-requires"
             run=$found
           fi
 

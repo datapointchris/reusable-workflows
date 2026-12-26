@@ -459,6 +459,7 @@ the same run:
 
 ```yaml
   deploy-directory:
+    name: Push the deploy directory      # what a skipped call is listed as
     needs: [image-api, image-web]
     uses: datapointchris/reusable-workflows/.github/workflows/webapp-deploy.yml@v1
     permissions:
@@ -484,9 +485,15 @@ the same run:
 - **A registry that takes a password from OpenBao** takes `registry`,
   `registry-username`, `openbao-registry-password` and `openbao-role`. Its
   calling job grants `id-token: write` in place of `packages: write`. A
-  registry served over plain HTTP also takes `plain-http: true`. The OIDC token
-  names this file as its `job_workflow_ref`, in place of the caller's, so
-  OpenBao's role has to accept it.
+  registry served over plain HTTP also takes `plain-http: true`. The job logs
+  in through this repository's `release/with-openbao-login`, read at the
+  workflow's commit, at the `BAO_ADDR` in the runner's environment.
+- **The OIDC token names this file as its `job_workflow_ref`, and the caller's
+  workflow as its `workflow_ref`.** Each caller's job presents the same
+  `job_workflow_ref`. So a role that accepts this file binds `workflow_ref` to
+  the caller's own workflow files, or any workflow on the branch that calls this
+  file logs in as that role. Change the role before the caller switches, or its
+  push stops where OpenBao refuses the role.
 
 `mode: redeploy` sends the receiver the newest finished run of the caller's
 release workflow at the dispatched commit, as GitHub's `workflow_run.completed`
@@ -511,13 +518,27 @@ jobs:
 
 - **`X-Hub-Signature-256` is an HMAC-SHA256 of the payload under
   `WEBHOOK_SECRET`.** The key reaches openssl on stdin, never a command line.
-- **A release run can succeed without building**, where its push changed
-  nothing the images read. `jobs-that-built-the-release` then names the jobs
-  that build it. Redeploy sends the newest run, at or before the commit's, in
-  which each of them succeeded.
+- **A release run can succeed without pushing a deploy directory**, where its
+  push changed nothing the images read. So redeploy sends the newest run, at or
+  before the commit's, in which the deploy job succeeded. A failed run is sent
+  as it is.
+- **`jobs-the-receiver-also-requires` names any other job the receiver
+  requires**, such as a browser test. The walk passes a run where one of them
+  did not succeed.
 
-A receiver that reads job names sees a called job as `<calling job's name> /
-<called job's name>`, such as `deploy-directory / Push the deploy directory`.
+A receiver that reads job names finds the deploy job in one of two forms:
+
+- **Where the calling job runs**, the jobs API lists `<calling job's name> /
+  Push the deploy directory`.
+- **Where the calling job is skipped**, it lists one job under the calling job's
+  name alone, with no called job.
+
+A calling job named `Push the deploy directory`, as above, is listed under
+that name when skipped, as a deploy job of the caller's own would be. A gate
+that accepts `Push the deploy directory` and any name ending in
+`/ Push the deploy directory` then works before and after a caller switches.
+Change the gate before the first caller switches. The redeploy walk accepts
+both forms. Renaming the deploy job breaks every receiver that reads it.
 
 ## Callers pin `@v1`, and a change reaches them only through a release
 

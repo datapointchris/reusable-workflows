@@ -22,9 +22,10 @@ README says what each one does and what a caller writes.
 - `.github/workflows/release.yml` releases this repository. It calls
   `fixtures.yml`, then cuts a version through `go-semantic-release.yml` and
   moves the major tag.
-- `.github/workflows/validate.yml`, `.pre-commit-config.yaml` and the lint
-  configs are generated from shared templates. A hand edit is overwritten on
-  the next regeneration.
+- `.github/workflows/validate.yml`, `.pre-commit-config.yaml`,
+  `release/with-openbao-login` and the lint configs are generated from shared
+  templates. A hand edit is overwritten on the next regeneration.
+  `webapp-deploy.yml` runs `release/with-openbao-login` to read OpenBao.
 
 ## What breaks callers
 
@@ -41,6 +42,13 @@ on their next run.
   starts. The README tells callers to grant `contents: write` and nothing else.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
+- **`webapp-deploy.yml` fetches `release/with-openbao-login` by its path.** It
+  reads raw.githubusercontent.com at the commit the workflow runs from, which a
+  public repository serves without a token. A commit that moves the script and
+  leaves that path behind breaks every deploy that reads OpenBao.
+- **Renaming `webapp-deploy.yml`'s deploy job breaks every receiver that reads
+  its name.** A deploy receiver gates on `Push the deploy directory`, so the
+  name is as much an interface as an input. It releases as a major.
 - **Caller-level `env` does not reach a called workflow.** Anything a workflow
   needs from the caller is an input.
 - **A change reaches callers only through a release.** A regeneration commits
