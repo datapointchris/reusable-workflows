@@ -638,6 +638,8 @@ the same run:
 - **A published version is never replaced.** A re-run that renders the same
   bytes pushes nothing, and other bytes under a published version fail the
   job. Every push is pulled back by its tag and compared byte for byte.
+  ghcr.io can answer "not found" for a tag just after its push, so the
+  read-back waits up to 30 seconds for the tag.
 - **A registry that takes a password from OpenBao** takes `registry`,
   `registry-username`, `openbao-registry-password` and `openbao-role`. Its
   calling job grants `id-token: write` in place of `packages: write`. A

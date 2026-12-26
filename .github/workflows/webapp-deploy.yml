@@ -415,7 +415,18 @@ jobs:
           fi
           [[ $pushed =~ ^sha256:[0-9a-f]{64}$ ]] || die "oras answered '$pushed' rather than a digest"
 
-          tagged=$(oras resolve "${oras_flags[@]}" "$deploy") || die "$deploy does not resolve after the push"
+          # ghcr.io answered "not found" for a tag 0.5 seconds after its push
+          # landed, in this repository's fixtures run 51879887328 on 2026-12-26.
+          # So the read-back waits up to 30 seconds for the tag to appear, and
+          # stops at once on any other error.
+          for ((attempt = 1; ; attempt++)); do
+            tagged=$(oras resolve "${oras_flags[@]}" "$deploy" 2> "$work/resolve.err") && break
+            if [ "$attempt" -ge 10 ] || ! grep -qF "$deploy: not found" "$work/resolve.err"; then
+              cat "$work/resolve.err" >&2
+              die "$deploy does not resolve after the push"
+            fi
+            sleep 3
+          done
           [ "$tagged" = "$pushed" ] || die "$deploy resolves to $tagged, not the $pushed this run pushed"
           oras pull "${oras_flags[@]}" --no-tty --output "$work/pulled" "$deploy" > /dev/null ||
             die "pulling $deploy back failed"

@@ -256,6 +256,9 @@ jobs:
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
+      # The digest comes from the push itself. ghcr.io answered "not found" for
+      # the tag 0.5 seconds after its push landed, in fixtures run 51879887328
+      # on 2026-12-26, so a read straight after the push is not proof of it.
       - name: Push a one-file image for the deploy directory to pin
         id: push
         env:
@@ -266,9 +269,9 @@ jobs:
           docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
           context=$(mktemp -d)
           echo "$TAG" > "$context/tag"
-          printf 'FROM scratch\nCOPY tag /\n' | docker build --quiet --tag "$IMAGE:$TAG" --file - "$context"
-          docker push --quiet "$IMAGE:$TAG"
-          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -er .digest)
+          printf 'FROM scratch\nCOPY tag /\n' | docker build --quiet --push --provenance=false \
+            --metadata-file "$RUNNER_TEMP/webapp-deploy-image.json" --tag "$IMAGE:$TAG" --file - "$context"
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/webapp-deploy-image.json")
           echo "Pushed $IMAGE:$TAG as $digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
