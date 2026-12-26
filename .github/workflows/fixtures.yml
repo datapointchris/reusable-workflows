@@ -87,3 +87,32 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_DIST: ${{ runner.temp }}/goreleaser-dist
         run: tests/finish-release-against-github.sh
+
+  # The calling job grants only contents: read, as every artifact caller does,
+  # so a job asking for more fails here first.
+  docs-deploy:
+    uses: ./.github/workflows/docs-deploy.yml
+    with:
+      deploy-target: artifact
+      directory: tests/fixtures/docs
+
+  # The fixture's one page builds to index.html at the site's root. An upload
+  # missing it means site-path and the build's output directory differ.
+  docs-deploy-site:
+    needs: docs-deploy
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: ${{ runner.temp }}/site
+
+      - name: Check the site artifact holds the fixture's index.html
+        env:
+          SITE: ${{ runner.temp }}/site
+        run: |
+          if [ ! -f "${SITE}/index.html" ]; then
+            echo "::error::the site artifact holds no index.html"
+            ls -la "$SITE"
+            exit 1
+          fi

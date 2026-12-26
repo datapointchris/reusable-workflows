@@ -1,0 +1,127 @@
+name: docs-deploy
+
+# Builds a caller's MkDocs site under a pinned uv and uploads it as the `site`
+# artifact. Under deploy-target gh-pages, it also pushes the site to the
+# gh-pages branch.
+#
+# The docs hub reads the `site` artifact from the caller's run, which it finds
+# by the caller's workflow path. A called workflow's artifacts belong to that
+# run, so the artifact keeps the name `site` whatever the caller.
+
+on:
+  workflow_call:
+    inputs:
+      deploy-target:
+        description: >-
+          Where the site goes once it is uploaded. `artifact` stops at the
+          upload, for a caller whose site a later job or the docs hub sends on.
+          `gh-pages` also runs `mkdocs gh-deploy --force` on the default
+          branch, so its calling job grants `contents: write`. Any other value
+          fails the run before it builds.
+        type: string
+        required: true
+      python:
+        description: >-
+          The Python the site builds under, set as UV_PYTHON. uv downloads it
+          where the runner has none.
+        type: string
+        default: "3.13"
+      build-command:
+        description: >-
+          The command that builds the site, run in directory once uv has
+          synced the locked environment. uv is on PATH.
+        type: string
+        default: uv run mkdocs build --strict
+      directory:
+        description: >-
+          Where pyproject.toml, uv.lock and mkdocs.yml sit. The sync, the build
+          command and the gh-pages push run there.
+        type: string
+        default: "."
+      site-path:
+        description: Where the build command writes the site, relative to directory.
+        type: string
+        default: site/
+      runs-on:
+        description: >-
+          A Linux runner, as JSON: '"ubuntu-26.04"', or
+          '["self-hosted","<label>"]' for a pool.
+        type: string
+        default: '"ubuntu-26.04"'
+
+jobs:
+  # The job asks for no permissions of its own. GitHub checks a called job's
+  # grant at startup, so asking for contents: write would fail every artifact
+  # caller that grants read. gh-pages pushes with the caller's grant instead.
+  build:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    env:
+      UV_PYTHON: ${{ inputs.python }}
+    steps:
+      - name: Refuse a deploy target this release does not know
+        env:
+          DEPLOY_TARGET: ${{ inputs.deploy-target }}
+        run: |
+          case "$DEPLOY_TARGET" in
+            artifact | gh-pages) ;;
+            *)
+              echo "::error::deploy-target '${DEPLOY_TARGET}' is not one this release knows: artifact or gh-pages"
+              exit 1
+              ;;
+          esac
+
+      - uses: actions/checkout@v7
+
+      # The same uv, downloaded the same way, as python-semantic-release.yml.
+      # The build command names uv, so its directory goes on PATH.
+      - name: Download uv
+        env:
+          VERSION: 0.12.18
+          SHA256_X86_64: 89eadd7c76fc063887959510d5ba0ab1264dfd5f1143b925ddb73021a40acf16
+          SHA256_AARCH64: afb6291f3f0a6b4521fc67b947822506c41dde5b60d2189dd8f3695b2ac8c9e7
+        run: |
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64) sha256=$SHA256_X86_64 ;;
+            aarch64) sha256=$SHA256_AARCH64 ;;
+            *)
+              echo "::error::no uv build is pinned for ${arch}"
+              exit 1
+              ;;
+          esac
+          name="uv-${arch}-unknown-linux-gnu"
+          archive="${RUNNER_TEMP}/${name}.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 20 -o "$archive" \
+            "https://github.com/astral-sh/uv/releases/download/${VERSION}/${name}.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "${RUNNER_TEMP}/${name}" >> "$GITHUB_PATH"
+
+      # --frozen installs the tree uv.lock holds and resolves nothing new.
+      - name: Sync the locked environment
+        working-directory: ${{ inputs.directory }}
+        run: uv sync --frozen
+
+      - name: Build the site
+        working-directory: ${{ inputs.directory }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: eval "$BUILD_COMMAND"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site
+          path: ${{ inputs.directory }}/${{ inputs.site-path }}
+          if-no-files-found: error
+          retention-days: 7
+
+      # A pull request's run, or a dispatch from another branch, builds and
+      # uploads the site and leaves the public copy alone. The caller's
+      # concurrency group orders two pushes, because each force-pushes the
+      # branch. A tip check would skip the push wherever the branch moved, and
+      # the caller's paths filter starts no run for a later push that skips the
+      # docs, so the site would never go out.
+      - name: Push the site to the gh-pages branch
+        if: inputs.deploy-target == 'gh-pages' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        working-directory: ${{ inputs.directory }}
+        run: uv run mkdocs gh-deploy --force
