@@ -7,8 +7,9 @@ README says what each one does and what a caller writes.
 ## Layout
 
 - `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
-  `go-semantic-release.yml` and `image-build.yml` are the product. Each
-  carries its inputs and outputs under `on.workflow_call`.
+  `go-semantic-release.yml`, `image-build.yml` and `delete-run-artifact.yml`
+  are the product. Each carries its inputs and outputs under
+  `on.workflow_call`.
 - `.github/workflows/validate-stacks.yml` is the product too, and forge renders
   it whole. `forge repos plan shared-validate` exits 1 where the committed file
   differs from forge's render, and `forge repos apply shared-validate` rewrites
@@ -24,7 +25,10 @@ README says what each one does and what a caller writes.
   prunes. On a branch it also runs both `finish` steps and the staged `upload`
   step against GitHub itself, through `tests/finish-release-against-github.sh`,
   on scratch tags it deletes. That job waits for `validate-stacks`, whose
-  cancel jobs would stop it mid-write.
+  cancel jobs would stop it mid-write. Once that job passes, or on main where
+  it skips, `delete-run-artifact.yml` deletes `staged-build`'s artifact and
+  runs again with nothing left. `delete-run-artifact-left-no-copy` then fails
+  where the run's unfiltered listing still holds a copy.
 - forge's tests cover `validate-stacks.yml`'s `already-passed` step against
   recorded API payloads, so this repository holds no bats suite for it.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
@@ -55,7 +59,14 @@ on their next run.
   `contents: write` and nothing else, and `validate-stacks.yml`'s callers to
   grant `contents: read` and `actions: write`. `image-build.yml` asks for no
   scope, so its job holds what the call grants, and a scope added to it would
-  fail every call that lacks it.
+  fail every call that lacks it. `delete-run-artifact.yml`'s callers grant
+  `actions: write`.
+- **A job that needs a scope the release workflows' callers lack goes in a
+  workflow of its own.** GitHub checks every job of a called workflow at
+  startup, a job its inputs skip included. So one such job inside
+  `go-semantic-release.yml` fails every caller, though only one stage uses it.
+  `delete-run-artifact.yml` is that shape: the one call that deletes grants
+  `actions: write`.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
 - **`image-build.yml` fetches `release/with-openbao-login` by its path.** It
