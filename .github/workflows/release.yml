@@ -22,13 +22,15 @@ jobs:
       contents: read
 
   # actions: write is for validate-stacks.yml's fixture, whose cancel jobs
-  # cancel the run once a job fails.
+  # cancel the run once a job fails. packages: write is for the image-build
+  # fixtures, which push to and prune their package on ghcr.io.
   fixtures:
     needs: validate
     uses: ./.github/workflows/fixtures.yml
     permissions:
       actions: write
       contents: write
+      packages: write
 
   # When go-semantic-release.yml's semver job fails here, major-tag is skipped
   # and callers stay on the last release.

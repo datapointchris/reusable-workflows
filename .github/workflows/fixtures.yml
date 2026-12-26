@@ -111,3 +111,152 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_DIST: ${{ runner.temp }}/goreleaser-dist
         run: tests/finish-release-against-github.sh
+
+  # image-build.yml builds tests/fixtures/image twice on each buildx driver.
+  # The publish call pushes the image and writes the registry cache. The
+  # rebuild call, on a fresh runner, reads that cache with no github_token
+  # secret, which every RUN in the Dockerfile needs. So the rebuild passes only
+  # where each step came from the cache. image-build-run loads each rebuild's
+  # artifact and runs it.
+  #
+  # Each call runs on a runner of its own, and a service container ends with
+  # its job. So the cache goes to ghcr.io, the registry a GitHub-hosted caller
+  # uses, under this run's id, so a concurrent run reads none of it.
+  image-build-publish-docker:
+    uses: ./.github/workflows/image-build.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      image: ghcr.io/${{ github.repository }}/image-build-fixture
+      tags: type=raw,value=${{ github.run_id }}-docker
+      cache-ref: ghcr.io/${{ github.repository }}/image-build-fixture:buildcache-${{ github.run_id }}-docker
+      context: tests/fixtures/image
+      file: tests/fixtures/image/Dockerfile
+      target: fixture
+      build-args: GREETING=hello from the docker driver
+      runs-on: '"ubuntu-26.04"'
+      driver: docker
+      push: true
+      github-token-secret: true
+
+  image-build-rebuild-docker:
+    needs: image-build-publish-docker
+    uses: ./.github/workflows/image-build.yml
+    permissions:
+      contents: read
+      packages: read
+    with:
+      image: ghcr.io/${{ github.repository }}/image-build-fixture
+      tags: type=raw,value=${{ github.run_id }}-docker
+      cache-ref: ghcr.io/${{ github.repository }}/image-build-fixture:buildcache-${{ github.run_id }}-docker
+      context: tests/fixtures/image
+      file: tests/fixtures/image/Dockerfile
+      target: fixture
+      build-args: GREETING=hello from the docker driver
+      runs-on: '"ubuntu-26.04"'
+      driver: docker
+      upload-image: true
+
+  image-build-publish-docker-container:
+    uses: ./.github/workflows/image-build.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      image: ghcr.io/${{ github.repository }}/image-build-fixture
+      tags: type=raw,value=${{ github.run_id }}-docker-container
+      cache-ref: ghcr.io/${{ github.repository }}/image-build-fixture:buildcache-${{ github.run_id }}-docker-container
+      context: tests/fixtures/image
+      file: tests/fixtures/image/Dockerfile
+      target: fixture
+      build-args: GREETING=hello from the docker-container driver
+      runs-on: '"ubuntu-26.04"'
+      driver: docker-container
+      push: true
+      github-token-secret: true
+
+  image-build-rebuild-docker-container:
+    needs: image-build-publish-docker-container
+    uses: ./.github/workflows/image-build.yml
+    permissions:
+      contents: read
+      packages: read
+    with:
+      image: ghcr.io/${{ github.repository }}/image-build-fixture
+      tags: type=raw,value=${{ github.run_id }}-docker-container
+      cache-ref: ghcr.io/${{ github.repository }}/image-build-fixture:buildcache-${{ github.run_id }}-docker-container
+      context: tests/fixtures/image
+      file: tests/fixtures/image/Dockerfile
+      target: fixture
+      build-args: GREETING=hello from the docker-container driver
+      runs-on: '"ubuntu-26.04"'
+      driver: docker-container
+      upload-image: true
+
+  image-build-run:
+    needs:
+      - image-build-publish-docker
+      - image-build-rebuild-docker
+      - image-build-publish-docker-container
+      - image-build-rebuild-docker-container
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.image-build-rebuild-docker.outputs.artifact }}
+          path: ${{ runner.temp }}/docker
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.image-build-rebuild-docker-container.outputs.artifact }}
+          path: ${{ runner.temp }}/docker-container
+
+      - name: Check each publish named a digest, then load each rebuild's image and run it
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}/image-build-fixture
+          RUN_ID: ${{ github.run_id }}
+          DOCKER_DIGEST: ${{ needs.image-build-publish-docker.outputs.digest }}
+          DOCKER_CONTAINER_DIGEST: ${{ needs.image-build-publish-docker-container.outputs.digest }}
+        run: |
+          for digest in "$DOCKER_DIGEST" "$DOCKER_CONTAINER_DIGEST"; do
+            if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::a publish call's digest output is '${digest}'"
+              exit 1
+            fi
+          done
+          for driver in docker docker-container; do
+            docker load -i "$RUNNER_TEMP/$driver/image.tar"
+            got=$(docker run --rm "$IMAGE:$RUN_ID-$driver")
+            want="hello from the $driver driver from the build context"
+            if [ "$got" != "$want" ]; then
+              echo "::error::the $driver driver's image printed '${got}', where '${want}' was expected"
+              exit 1
+            fi
+            echo "the $driver driver's image printed: $got"
+          done
+
+  # Each run adds its images and caches to the package, so each run removes
+  # the versions over a day old. A run still in flight has nothing that old.
+  # The repository published the package from a workflow, so its token holds
+  # admin on it.
+  image-build-prune:
+    needs: image-build-run
+    if: always()
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+    steps:
+      - name: Delete the fixture image's versions over a day old
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          package=$(jq -rn --arg name "${GITHUB_REPOSITORY#*/}/image-build-fixture" '$name | @uri')
+          versions="/users/$OWNER/packages/container/$package/versions"
+          cutoff=$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)
+          old=$(gh api --paginate "$versions" --jq ".[] | select(.created_at < \"$cutoff\") | .id")
+          for id in $old; do
+            gh api -X DELETE "$versions/$id"
+          done
+          echo "Deleted $(wc -w <<< "$old") versions created before $cutoff"

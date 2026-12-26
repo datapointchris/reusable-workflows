@@ -6,9 +6,9 @@ README says what each one does and what a caller writes.
 
 ## Layout
 
-- `.github/workflows/python-semantic-release.yml`, `python-publish.yml` and
-  `go-semantic-release.yml` are the product. Each carries its inputs and
-  outputs under `on.workflow_call`.
+- `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
+  `go-semantic-release.yml` and `image-build.yml` are the product. Each
+  carries its inputs and outputs under `on.workflow_call`.
 - `.github/workflows/validate-stacks.yml` is the product too, and forge renders
   it whole. `forge repos plan shared-validate` exits 1 where the committed file
   differs from forge's render, and `forge repos apply shared-validate` rewrites
@@ -19,22 +19,25 @@ README says what each one does and what a caller writes.
   `validate-stacks.yml` once with every stack that has a job, against
   `tests/fixtures/validate-stacks/`. It passes `caller-workflow-file:
   fixtures.yml`, so this repository's own `validate.yml` runs never vouch for
-  those jobs. On a branch it also runs both `finish` steps and the staged
-  `upload` step against GitHub itself, through
-  `tests/finish-release-against-github.sh`, on scratch tags it deletes. That
-  job waits for `validate-stacks`, whose cancel jobs would stop it mid-write.
+  those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
+  on each buildx driver, pushing to a fixture package on ghcr.io, which it
+  prunes. On a branch it also runs both `finish` steps and the staged `upload`
+  step against GitHub itself, through `tests/finish-release-against-github.sh`,
+  on scratch tags it deletes. That job waits for `validate-stacks`, whose
+  cancel jobs would stop it mid-write.
 - forge's tests cover `validate-stacks.yml`'s `already-passed` step against
   recorded API payloads, so this repository holds no bats suite for it.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
   step id. They run against scratch repositories, a bare repository standing
-  in for `origin`, `tests/github-api-stub.py`, and a local pypiserver at the
-  version the private index runs.
+  in for `origin`, `tests/github-api-stub.py`, `tests/openbao-stub.py`, and a
+  local pypiserver at the version the private index runs.
 - `.github/workflows/release.yml` releases this repository. It calls
   `fixtures.yml`, then cuts a version through `go-semantic-release.yml` and
   moves the major tag.
-- `.github/workflows/validate.yml`, `.pre-commit-config.yaml` and the lint
-  configs are generated from shared templates. A hand edit is overwritten on
-  the next regeneration.
+- `.github/workflows/validate.yml`, `.pre-commit-config.yaml`,
+  `release/with-openbao-login` and the lint configs are generated from shared
+  templates. A hand edit is overwritten on the next regeneration.
+  `image-build.yml` runs `release/with-openbao-login` to read OpenBao.
 
 ## What breaks callers
 
@@ -50,9 +53,15 @@ on their next run.
   a scope the callers do not grant fails every caller's run before a job
   starts. The README tells a release workflow's callers to grant
   `contents: write` and nothing else, and `validate-stacks.yml`'s callers to
-  grant `contents: read` and `actions: write`.
+  grant `contents: read` and `actions: write`. `image-build.yml` asks for no
+  scope, so its job holds what the call grants, and a scope added to it would
+  fail every call that lacks it.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
+- **`image-build.yml` fetches `release/with-openbao-login` by its path.** It
+  reads raw.githubusercontent.com at the commit the workflow runs from, which a
+  public repository serves without a token. A commit that moves the script and
+  leaves that path behind breaks every image build that reads OpenBao.
 - **Caller-level `env` does not reach a called workflow.** Anything a workflow
   needs from the caller is an input.
 - **A change reaches callers only through a release.** A regeneration commits
@@ -80,6 +89,8 @@ A new step that pushes, tags or creates a release takes the same condition.
 Under `stage: publish`, the upload reads the `released` step's version, and
 `released` skips where `tip` sets `superseded`. `stage: version` and
 `stage: build` write nothing to the remote, so neither runs `tip`.
+`image-build.yml` pushes an image and writes no tag or release, so it runs no
+`tip` either.
 
 A re-run finishing its own tag is not superseded. The step works that out from
 where the tags sit, never from `GITHUB_RUN_ATTEMPT`. A re-run after a failed
@@ -134,6 +145,9 @@ where its tool is pinned:
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.
 - twine by `--from twine==<version>` in `python-publish.yml`'s check step.
+- BuildKit, for the `docker-container` driver, by the `image=` reference in
+  `image-build.yml`'s setup-buildx-action `driver-opts`, by version and
+  digest. The `docker` driver runs the BuildKit inside the runner's daemon.
 
 A pin moves only in a commit here. `fixtures.yml` runs both release workflows at
 their pins before any caller sees them. It does not run `python-publish.yml`.
@@ -162,6 +176,13 @@ The workflows run only on GitHub. `fixtures.yml` runs on every push to a branch
 other than `main`, and `release.yml` runs it again on `main` before cutting a
 version. A pull request also runs `validate.yml`, whose jactionlint checks each
 local `uses:` call against the called workflow's inputs.
+
+`image-build.yml`'s fixtures run on GitHub-hosted runners alone, because a
+public repository never reaches a self-hosted one. So nothing here runs the
+`docker` driver inside a user-namespaced runner pod, and a private caller's
+first run is where that shows. Each `RUN` in `tests/fixtures/image/Dockerfile`
+needs a secret that the rebuild call withholds, so the build itself fails
+where a step missed the cache.
 
 Their tools run locally against the fixtures:
 
