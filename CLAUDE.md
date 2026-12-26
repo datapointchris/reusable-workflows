@@ -22,9 +22,10 @@ README says what each one does and what a caller writes.
 - `.github/workflows/release.yml` releases this repository. It calls
   `fixtures.yml`, then cuts a version through `go-semantic-release.yml` and
   moves the major tag.
-- `.github/workflows/validate.yml`, `.pre-commit-config.yaml` and the lint
-  configs are generated from shared templates. A hand edit is overwritten on
-  the next regeneration.
+- `.github/workflows/validate.yml`, `.pre-commit-config.yaml`,
+  `release/with-openbao-login` and the lint configs are generated from shared
+  templates. A hand edit is overwritten on the next regeneration.
+  `image-build.yml` runs `release/with-openbao-login` to read OpenBao.
 
 ## What breaks callers
 
@@ -43,6 +44,10 @@ on their next run.
   call grants, and a scope added to it would fail every call that lacks it.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
+- **`image-build.yml` fetches `release/with-openbao-login` by its path.** It
+  reads raw.githubusercontent.com at the commit the workflow runs from, which a
+  public repository serves without a token. A commit that moves the script and
+  leaves that path behind breaks every image build that reads OpenBao.
 - **Caller-level `env` does not reach a called workflow.** Anything a workflow
   needs from the caller is an input.
 - **A change reaches callers only through a release.** A regeneration commits

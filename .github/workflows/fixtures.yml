@@ -132,6 +132,7 @@ jobs:
       build-args: GREETING=hello from the docker driver
       runs-on: '"ubuntu-26.04"'
       driver: docker
+      upload-image: true
 
   image-build-publish-docker-container:
     uses: ./.github/workflows/image-build.yml
@@ -167,6 +168,7 @@ jobs:
       build-args: GREETING=hello from the docker-container driver
       runs-on: '"ubuntu-26.04"'
       driver: docker-container
+      upload-image: true
 
   image-build-run:
     needs:

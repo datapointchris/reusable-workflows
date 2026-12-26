@@ -1,8 +1,9 @@
 name: image-build
 
 # Builds a Docker image with buildx. A publishing call pushes it and writes its
-# layer cache to a registry. Any other call reads that cache, writes the image
-# as an OCI tarball, and uploads it for the caller's next job.
+# layer cache to a registry. Any other call only reads that cache. Where it sets
+# upload-image, it also uploads the image as an OCI tarball for the caller's
+# next job.
 #
 # On a self-hosted runner the build takes buildx's docker driver, which builds
 # inside the runner's Docker daemon and starts no privileged container. On a
@@ -33,9 +34,16 @@ on:
         required: true
       push:
         description: >-
-          Push the image and write the registry cache. Where false, the image
-          is written as image.tar, an OCI tarball, into the artifact the
-          artifact output names.
+          Push the image and write the registry cache. Where false, the build
+          keeps nothing but the cache it read, unless upload-image is set.
+        type: boolean
+        default: false
+      upload-image:
+        description: >-
+          Where push is false, write the image as image.tar, an OCI tarball,
+          into the artifact the artifact output names, for the caller's next
+          job to load. Every private repository's artifacts share one storage
+          allowance, so a build that only checks the Dockerfile leaves it off.
         type: boolean
         default: false
       context:
@@ -66,6 +74,16 @@ on:
           docker/metadata-action would set from the repository.
         type: string
         default: ""
+      provenance:
+        description: >-
+          The provenance attestation, such as mode=max or false. Empty takes
+          docker/build-push-action's default.
+        type: string
+        default: ""
+      sbom:
+        description: Attach an SBOM attestation to the image.
+        type: boolean
+        default: false
       driver:
         description: >-
           The buildx driver: docker or docker-container. Empty takes docker on
@@ -79,7 +97,10 @@ on:
       registry:
         description: >-
           A registry, as host:port, that a push logs in to with a password from
-          OpenBao. Empty logs in to ghcr.io alone.
+          OpenBao. Empty logs in to ghcr.io alone. A build that does not push
+          reads a cache there only where the registry allows an anonymous
+          pull. On the docker driver, the daemon has to list a plain-HTTP
+          registry as insecure.
         type: string
         default: ""
       registry-username:
@@ -115,8 +136,8 @@ on:
         value: ${{ jobs.build.outputs.digest }}
       artifact:
         description: >-
-          The artifact holding image.tar, where push is false. Empty where push
-          is true.
+          The artifact holding image.tar, where upload-image is true. Empty
+          otherwise.
         value: ${{ jobs.build.outputs.artifact }}
 
 # No permissions block, so the job holds what the calling job grants and
@@ -134,9 +155,9 @@ jobs:
       run:
         shell: bash
     env:
-      # Each build uploads its build record as an artifact, and nothing reads
-      # them.
-      DOCKER_BUILD_RECORD_RETENTION_DAYS: 1
+      # Nothing reads a build record, and every private repository's
+      # artifacts share one storage allowance, so none is uploaded.
+      DOCKER_BUILD_RECORD_UPLOAD: false
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       artifact: ${{ steps.plan.outputs.artifact }}
@@ -155,6 +176,7 @@ jobs:
         env:
           IMAGE: ${{ inputs.image }}
           PUSH: ${{ inputs.push }}
+          UPLOAD_IMAGE: ${{ inputs.upload-image }}
           DRIVER: ${{ inputs.driver }}
           CACHE_REF: ${{ inputs.cache-ref }}
           REGISTRY: ${{ inputs.registry }}
@@ -206,10 +228,17 @@ jobs:
             [ -n "$OPENBAO_ROLE" ] || fail "reading from OpenBao needs openbao-role"
           fi
 
+          artifact=''
+          if [ "$UPLOAD_IMAGE" = true ]; then
+            if [ "$PUSH" = true ]; then
+              fail "upload-image is for a build that does not push"
+            else
+              artifact="image-$CHECK_RUN_ID"
+            fi
+          fi
+
           [ "$failed" = false ] || exit 1
 
-          artifact=''
-          [ "$PUSH" = true ] || artifact="image-$CHECK_RUN_ID"
           {
             echo "driver=$driver"
             echo "cache-ref=${CACHE_REF:-$IMAGE:buildcache}"
@@ -242,11 +271,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # One OpenBao login reads the registry password and every build secret,
-      # then the token is revoked. BAO_ADDR comes from the runner's
-      # environment, and BAO_CACERT too where the system trust lacks OpenBao's
-      # CA. Each value is masked before anything could print it, and none
-      # reaches an argv.
+      # The login is this repository's release/with-openbao-login, a copy of
+      # the one script every job logs in to OpenBao through. It is read at the
+      # commit this workflow runs from, into the job's temporary directory, so
+      # it stays out of the caller's build context.
+      - name: Fetch the OpenBao login at this workflow's commit
+        id: openbao-login-script
+        if: steps.plan.outputs.openbao == 'true'
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ -z "$WORKFLOW_REPOSITORY" ] || [ -z "$WORKFLOW_SHA" ]; then
+            echo "::error::the job context names no workflow repository or commit, so there is no login script to fetch"
+            exit 1
+          fi
+          curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 -o "$RUNNER_TEMP/with-openbao-login" \
+            "https://raw.githubusercontent.com/$WORKFLOW_REPOSITORY/$WORKFLOW_SHA/release/with-openbao-login"
+          chmod 700 "$RUNNER_TEMP/with-openbao-login"
+
+      # One login, as the caller's role, reads the registry password and every
+      # build secret, masks each, and revokes its token when the writer ends.
+      # The writer runs with each value in its environment, so none reaches an
+      # argv. A build secret's id may hold . or -, which a variable name
+      # cannot, so the nth secret reads into IMAGE_BUILD_SECRET_<n>.
       #
       # The registry login is written into the Docker config rather than made
       # with docker login, which asks the daemon, and a daemon refuses a
@@ -263,95 +311,35 @@ jobs:
           REGISTRY_USERNAME: ${{ inputs.registry-username }}
           REGISTRY_PASSWORD_LOCATION: ${{ inputs.openbao-registry-password }}
         run: |
-          set -u
-          umask 077
-          if [ -z "${BAO_ADDR:-}" ]; then
-            echo "::error::BAO_ADDR is unset in the runner's environment, so there is no OpenBao to log in to"
-            exit 1
-          fi
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-            echo "::error::the calling job grants no id-token: write, so GitHub mints no token for OpenBao"
-            exit 1
-          fi
+          SECRETS_DIR="$RUNNER_TEMP/image-build-secrets"
+          SECRET_IDS=$(jq -r 'keys_unsorted[]' <<< "$BUILD_SECRETS")
+          export SECRETS_DIR SECRET_IDS
 
-          # A host that drops packets fails the call here rather than at the
-          # job's limit. An HTTP error keeps its body, which says whether the
-          # role or the policy refused.
-          bounded_curl() {
-            curl -sS --connect-timeout 10 --max-time 30 --fail-with-body "$@"
-          }
-          trust=()
-          [ -z "${BAO_CACERT:-}" ] || trust=(--cacert "$BAO_CACERT")
-
-          # A workflow command ends at its line, so a multi-line value is
-          # masked a line at a time. The runner unescapes %, so it is escaped.
-          mask() {
-            local line
-            while IFS= read -r line; do
-              line=${line%$'\r'}
-              [ -n "$line" ] || continue
-              printf '::add-mask::%s\n' "${line//%/%25}"
-            done <<< "$1"
-          }
-
-          secrets_dir="$RUNNER_TEMP/image-build-secrets"
-          mkdir -p "$secrets_dir"
-          headers="$secrets_dir/.headers"
-          token=''
-          revoke() {
-            if [ -n "$token" ] &&
-              ! bounded_curl "${trust[@]}" -o /dev/null -X POST -H @"$headers" "$BAO_ADDR/v1/auth/token/revoke-self"; then
-              echo "::warning::the OpenBao token for role $OPENBAO_ROLE was not revoked, and lives until its TTL"
-            fi
-            rm -f "$headers"
-          }
-          trap revoke EXIT
-
-          printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$headers"
-          if ! answer=$(bounded_curl -H @"$headers" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=openbao"); then
-            echo "::error::GitHub minted no OIDC token for audience openbao: $answer"
-            exit 1
-          fi
-          jwt=$(jq -er .value <<< "$answer")
-          mask "$jwt"
-
-          if ! answer=$(JWT=$jwt jq -n '{role: env.OPENBAO_ROLE, jwt: env.JWT}' |
-            bounded_curl "${trust[@]}" --data @- "$BAO_ADDR/v1/auth/github-actions/login"); then
-            echo "::error::OpenBao refused role $OPENBAO_ROLE on auth/github-actions: $answer"
-            exit 1
-          fi
-          token=$(jq -er .auth.client_token <<< "$answer")
-          mask "$token"
-          printf 'X-Vault-Token: %s\n' "$token" > "$headers"
-
-          # Usage: read_into <path>#<field> <file>
-          read_into() {
-            local path=${1%%#*} field=${1#*#} answer
-            if ! answer=$(bounded_curl "${trust[@]}" -H @"$headers" "$BAO_ADDR/v1/$path"); then
-              echo "::error::OpenBao did not read $path as role $OPENBAO_ROLE: $answer"
-              return 1
-            fi
-            if ! FIELD=$field jq -ej '.data.data[env.FIELD] | strings' <<< "$answer" > "$2"; then
-              echo "::error::$path holds no field $field"
-              return 1
-            fi
-            mask "$(cat "$2")"
-          }
-
-          # The masks print to the log, so the output is written once every
-          # secret is read.
-          secret_files=''
-          while IFS=$'\t' read -r id location; do
-            read_into "$location" "$secrets_dir/$id"
-            secret_files+="$id=$secrets_dir/$id"$'\n'
-          done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<< "$BUILD_SECRETS")
-          printf 'secret-files<<SECRET_FILES_END\n%sSECRET_FILES_END\n' "$secret_files" >> "$GITHUB_OUTPUT"
-
+          secrets=()
+          i=0
+          while IFS= read -r location; do
+            secrets+=(--secret "IMAGE_BUILD_SECRET_$i=$location")
+            i=$((i + 1))
+          done < <(jq -r '.[]' <<< "$BUILD_SECRETS")
           if [ "$REGISTRY_LOGIN" = true ]; then
-            read_into "$REGISTRY_PASSWORD_LOCATION" "$secrets_dir/.registry-password"
-            auth=$(printf '%s:%s' "$REGISTRY_USERNAME" "$(cat "$secrets_dir/.registry-password")" | base64 -w0)
-            rm -f "$secrets_dir/.registry-password"
-            mask "$auth"
+            secrets+=(--secret "REGISTRY_PASSWORD=$REGISTRY_PASSWORD_LOCATION")
+          fi
+
+          write_secrets=$(
+            cat << 'WRITER'
+          set -euo pipefail
+          umask 077
+          mkdir -p "$SECRETS_DIR"
+          i=0
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            var="IMAGE_BUILD_SECRET_$i"
+            printf '%s' "${!var}" > "$SECRETS_DIR/$id"
+            i=$((i + 1))
+          done <<< "$SECRET_IDS"
+          if [ "$REGISTRY_LOGIN" = true ]; then
+            auth=$(printf '%s:%s' "$REGISTRY_USERNAME" "$REGISTRY_PASSWORD" | base64 -w0)
+            printf '::add-mask::%s\n' "$auth"
             config="$DOCKER_CONFIG/config.json"
             mkdir -p "$DOCKER_CONFIG"
             [ -f "$config" ] || echo '{}' > "$config"
@@ -359,6 +347,15 @@ jobs:
             mv "$config.new" "$config"
             echo "Logged in to $REGISTRY as $REGISTRY_USERNAME"
           fi
+          WRITER
+          )
+          "$RUNNER_TEMP/with-openbao-login" --role "$OPENBAO_ROLE" "${secrets[@]}" -- bash -c "$write_secrets"
+
+          secret_files=''
+          while IFS= read -r id; do
+            [ -z "$id" ] || secret_files+="$id=$SECRETS_DIR/$id"$'\n'
+          done <<< "$SECRET_IDS"
+          printf 'secret-files<<SECRET_FILES_END\n%sSECRET_FILES_END\n' "$secret_files" >> "$GITHUB_OUTPUT"
 
       - name: Resolve the tags and labels
         id: meta
@@ -372,7 +369,8 @@ jobs:
       # Every build reads the cache, and only a push writes it, so a build that
       # publishes nothing cannot plant a layer that a release then ships. The
       # export runs after the push, so a failed one leaves the image published
-      # and the job green.
+      # and the job green. A build that neither pushes nor uploads keeps no
+      # image, and the docker driver would otherwise load it into the daemon.
       - name: Build
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -384,8 +382,10 @@ jobs:
           build-args: ${{ inputs.build-args }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          provenance: ${{ inputs.provenance }}
+          sbom: ${{ inputs.sbom }}
           push: ${{ inputs.push }}
-          outputs: ${{ !inputs.push && format('type=oci,dest={0}/image-build/image.tar', runner.temp) || '' }}
+          outputs: ${{ !inputs.push && (inputs.upload-image && format('type=oci,dest={0}/image-build/image.tar', runner.temp) || 'type=cacheonly') || '' }}
           secrets: ${{ inputs.github-token-secret && format('github_token={0}', github.token) || '' }}
           secret-files: ${{ steps.openbao.outputs.secret-files }}
           cache-from: type=registry,ref=${{ steps.plan.outputs.cache-ref }}
@@ -398,18 +398,21 @@ jobs:
           IMAGE: ${{ inputs.image }}
           DIGEST: ${{ steps.build.outputs.digest }}
           PUSH: ${{ inputs.push }}
+          UPLOAD_IMAGE: ${{ inputs.upload-image }}
         run: |
           if [ "$PUSH" = true ]; then
             echo "Pushed \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
-          else
+          elif [ "$UPLOAD_IMAGE" = true ]; then
             echo "Built \`$IMAGE@$DIGEST\` into image.tar" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Built \`$IMAGE\` and kept no image" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       # A runner on another machine cannot see an image this job's daemon
       # holds, so the next job loads it from here. The layers are compressed
       # already, so the zip stores them as they are.
       - name: Upload the image
-        if: ${{ !inputs.push }}
+        if: ${{ !inputs.push && inputs.upload-image }}
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.plan.outputs.artifact }}

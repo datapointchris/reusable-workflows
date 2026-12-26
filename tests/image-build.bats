@@ -30,6 +30,8 @@ setup() {
   export GITHUB_OUTPUT="$BATS_TEST_TMPDIR/github-output"
   mkdir -p "$DOCKER_CONFIG"
   touch "$GITHUB_OUTPUT"
+  # The step the openbao step follows fetches this, at the workflow's commit.
+  cp "$BATS_TEST_DIRNAME/../release/with-openbao-login" "$RUNNER_TEMP/with-openbao-login"
 }
 
 teardown() {
@@ -39,9 +41,9 @@ teardown() {
 # Each step reads its inputs from its env block. These take a variable set on
 # the call, and an input's default otherwise.
 
-# Usage: [PUSH=…] [REGISTRY=…] [OPENBAO_ROLE=…] plan <runner environment> <driver input>
+# Usage: [PUSH=…] [UPLOAD_IMAGE=…] [REGISTRY=…] [OPENBAO_ROLE=…] plan <runner environment> <driver input>
 plan() {
-  IMAGE=ghcr.io/owner/demo PUSH=${PUSH:-false} CACHE_REF='' CHECK_RUN_ID=42 \
+  IMAGE=ghcr.io/owner/demo PUSH=${PUSH:-false} UPLOAD_IMAGE=${UPLOAD_IMAGE:-false} CACHE_REF='' CHECK_RUN_ID=42 \
     REGISTRY=${REGISTRY:-} REGISTRY_USERNAME='' REGISTRY_PASSWORD_LOCATION='' \
     OPENBAO_ROLE=${OPENBAO_ROLE:-} BUILD_SECRETS='{}' \
     RUNNER_ENVIRONMENT=$1 DRIVER=$2 run_step image-build.yml build plan
@@ -54,8 +56,8 @@ openbao() {
     REGISTRY_PASSWORD_LOCATION=${REGISTRY_PASSWORD_LOCATION:-} run_step image-build.yml build openbao
 }
 
-@test "plan: an empty driver takes docker on a self-hosted runner and docker-container on a GitHub-hosted one" {
-  run plan self-hosted ''
+@test "plan: an empty driver takes docker on a self-hosted runner and docker-container on a GitHub-hosted one, and only upload-image names an artifact" {
+  UPLOAD_IMAGE=true run plan self-hosted ''
   assert_success
   run plan github-hosted ''
   assert_success
@@ -66,15 +68,17 @@ cache-ref=ghcr.io/owner/demo:buildcache
 artifact=image-42
 driver=docker-container
 cache-ref=ghcr.io/owner/demo:buildcache
-artifact=image-42"
+artifact="
 }
 
 @test "plan: a push to a registry names each input it lacks before anything is built" {
-  REGISTRY=10.0.0.1:5000 PUSH=true run plan self-hosted docker
+  REGISTRY=10.0.0.1:5000 PUSH=true UPLOAD_IMAGE=true run plan self-hosted docker
   assert_failure
   assert_output "::error::a push to 10.0.0.1:5000 needs registry-username
 ::error::a push to 10.0.0.1:5000 needs openbao-registry-password as <path>#<field>
-::error::reading from OpenBao needs openbao-role"
+::error::reading from OpenBao needs openbao-role
+::error::upload-image is for a build that does not push"
+  [ ! -s "$GITHUB_OUTPUT" ]
 }
 
 @test "openbao: each build secret becomes a file the build mounts, and the registry login lands in the Docker config" {
@@ -90,7 +94,8 @@ EOF
     REGISTRY_LOGIN=true REGISTRY=10.0.0.1:5000 REGISTRY_USERNAME=demo-push \
     REGISTRY_PASSWORD_LOCATION=github/data/demo/registry#password run openbao
   assert_success
-  for value in the-jwt the-openbao-token profile-secret -----BEGIN\ KEY----- line-two registry-secret; do
+  auth=$(printf 'demo-push:registry-secret' | base64 -w0)
+  for value in the-jwt the-openbao-token profile-secret -----BEGIN\ KEY----- line-two registry-secret "$auth"; do
     assert_line "::add-mask::$value"
   done
 
@@ -108,7 +113,7 @@ SECRET_FILES_END"
 signing_key"
 
   run jq -cS . "$DOCKER_CONFIG/config.json"
-  assert_output "{\"auths\":{\"10.0.0.1:5000\":{\"auth\":\"$(printf 'demo-push:registry-secret' | base64 -w0)\"},\"ghcr.io\":{\"auth\":\"Z2hjcg==\"}}}"
+  assert_output "{\"auths\":{\"10.0.0.1:5000\":{\"auth\":\"$auth\"},\"ghcr.io\":{\"auth\":\"Z2hjcg==\"}}}"
 
   run jq -c . "$STATE/logins"
   assert_output '{"role":"demo","jwt":"the-jwt"}'
@@ -124,7 +129,7 @@ POST /v1/auth/token/revoke-self the-openbao-token"
 @test "openbao: a path the role cannot read fails the step and names it, and the token is still revoked" {
   BUILD_SECRETS='{"profiles_password": "github/data/other/profiles#password"}' run openbao
   assert_failure
-  assert_line --partial "::error::OpenBao did not read github/data/other/profiles as role demo"
+  assert_line --partial "with-openbao-login: OpenBao did not read github/data/other/profiles as role demo"
   run tail -n 1 "$STATE/requests"
   assert_output "POST /v1/auth/token/revoke-self the-openbao-token"
 }
