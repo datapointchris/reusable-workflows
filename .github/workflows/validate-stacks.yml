@@ -3,18 +3,18 @@ name: Validate stacks
 
 # forge renders this file from its CI blocks, the blocks each repository's
 # validate.yml was rendered from, and a hand edit is lost on the next render.
-# A repository's validate.yml calls it with its stacks, components, hooks and
-# runner labels. Each job names the permissions it uses, and the calling job
-# grants contents: read and actions: write, their union.
+# A repository's validate.yml can call it, passing its stacks, components,
+# hooks and runner labels. Each job names the permissions it uses, and the
+# calling job grants contents: read and actions: write, their union.
 on:
   workflow_call:
     inputs:
       stacks:
-        description: "The repo's stacks as a JSON array, among python, go, rust, vue, terraform, docker. Each with checks of its own runs a job. go, vue, terraform and docker set themselves up in the hooks job, and docker runs no job."
+        description: "The repo's stacks as a JSON array, each named by the block category that lints it, among python, go, rust, vue, docker, and terraform. python, go, rust, vue, and terraform each run a job. go, vue, docker, and terraform set themselves up in the hooks job."
         type: string
         required: true
       components:
-        description: "A JSON object keyed by stack. Each value lists that stack's components, each as {\"dir\": \".\", \"runs-on\": [...], \"uv-python\": \"3.13\"}. dir is from the repo root. runs-on is the component's own labels, in place of the runs-on input. uv-python is a python component's own Python, in place of the uv-python input."
+        description: "A JSON object keyed by stack. Each value lists that stack's components, each as {\"dir\": \".\", \"runs-on\": [...], \"uv-python\": \"3.13\"}. dir is the component's directory from the repo root, \".\" at the root. runs-on is the component's own labels, in place of the runs-on input. uv-python is a python component's own Python, in place of the uv-python input."
         type: string
         required: false
         default: "{}"
@@ -42,13 +42,18 @@ on:
         type: string
         required: false
         default: ""
+      caller-workflow-file:
+        description: "The caller's own file name under .github/workflows. A push skips every job only where a pull request's run of that workflow passed the same tree, and only that workflow's own pull request runs cancel each other. A caller whose pull request runs are not these jobs, such as a fixture, names its own file, so no other workflow's run vouches for it."
+        type: string
+        required: false
+        default: "validate.yml"
 
 # A newer push to a pull request cancels its run in progress. A run another
 # workflow calls, such as a release, is keyed to its own run, so nothing
 # cancels it.
 concurrency:
-  group: validate-${{ github.event_name == 'pull_request' && contains(github.workflow_ref, '/.github/workflows/validate.yml@') && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && contains(github.workflow_ref, '/.github/workflows/validate.yml@') && github.event.action == 'synchronize' }}
+  group: validate-${{ github.event_name == 'pull_request' && contains(github.workflow_ref, format('/.github/workflows/{0}@', inputs.caller-workflow-file)) && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && contains(github.workflow_ref, format('/.github/workflows/{0}@', inputs.caller-workflow-file)) && github.event.action == 'synchronize' }}
 
 permissions:
   contents: read
@@ -132,7 +137,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           OWN_JOB: "Whether this commit's tree already passed this workflow"
-          WORKFLOW_FILE: "validate.yml"
+          WORKFLOW_FILE: "${{ inputs.caller-workflow-file }}"
           CANCEL_JOBS: "Cancel the run when "
           CACHE_KEY_FILES: ${{ !contains(fromJSON(inputs.runs-on), 'self-hosted') && '(^|/)(\.pre-commit-config\.yaml|go\.sum|package-lock\.json|uv\.lock|pyproject\.toml|[^/]*(requirements|constraints)[^/]*\.(txt|in)|[^/]*\.py\.lock)$' || '' }}
         run: |
@@ -916,13 +921,12 @@ jobs:
           tofu_version: "1.13.12"
           tofu_wrapper: false
 
-      # The standard hooks in the repo's committed pre-commit config. A push from
+      # Hooks from the repo's committed pre-commit config, run by id. A push from
       # a checkout that never ran `pre-commit install`, or a merge in the web UI,
       # passes every hook by not running it, and this is the gate that catches
       # both. CI runs the hooks themselves rather than copies of their checks,
       # because a copy is a second spelling of the check that drifts from the
-      # first. refcheck is left out: it tests `~` paths, and a runner's home holds
-      # none of the repos a desk installs there.
+      # first.
       - name: Install uv
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
@@ -946,9 +950,8 @@ jobs:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
 
-      # The bats hook is `language: system`, so bats has to be on PATH. Every
-      # config carries the hook, and the step does nothing where there are no
-      # suites.
+      # The bats hook is `language: system`, so bats has to be on PATH. The step
+      # does nothing where tests/ holds no suites.
       #
       # All three are cloned at a tag rather than from main: a test harness
       # that moves on its own turns an unrelated upstream change into a failing
@@ -1157,12 +1160,11 @@ jobs:
           # package uploaded after the date, so pre-commit's dependencies stay
           # the ones its version was pinned with.
           #
-          # setup-go exports GOTOOLCHAIN=local, and this job sets Go up once per
-          # module. Under local, a later setup-go ignores its go.mod's toolchain
-          # line, and each module's go refuses a go.mod asking for a newer
-          # release. auto lets each module's go switch to the toolchain its
-          # go.mod names. It is exported in the script, where no GITHUB_ENV
-          # write can override it.
+          # setup-go exports GOTOOLCHAIN=local. Under local, a later setup-go
+          # ignores its go.mod's toolchain line, and a module's go refuses a
+          # go.mod asking for a newer release than the one set up. auto lets
+          # each module's go switch to the toolchain its go.mod names. It is
+          # exported in the script, where no GITHUB_ENV write can override it.
           #
           # A hook that passes prints a line ending in Passed, and one with no
           # files to check prints Skipped, both exiting 0.
@@ -1192,8 +1194,10 @@ jobs:
 
       # The caller names the hooks, so one step runs each in turn, in a group
       # of the log, and names each failed hook in an annotation. Each runs
-      # whatever the hooks before it found. GITHUB_TOKEN reaches the second
-      # step alone, which runs the hooks that install from GitHub.
+      # whatever the hooks before it found. Only the second step puts
+      # GITHUB_TOKEN in its environment, for the hooks that install from
+      # GitHub. That is no fence: the checkout keeps the job's token in
+      # .git/config for every step.
       - name: pre-commit run each hook
         if: ${{ !cancelled() && steps.hook-scope.outcome == 'success' }}
         env:

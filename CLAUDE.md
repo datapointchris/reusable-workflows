@@ -17,9 +17,14 @@ README says what each one does and what a caller writes.
 - `.github/workflows/fixtures.yml` runs both release workflows against
   `tests/fixtures/`, and the Go one's `stage: build`. It calls
   `validate-stacks.yml` once with every stack that has a job, against
-  `tests/fixtures/validate-stacks/`. On a branch it also runs
-  both `finish` steps and the staged `upload` step against GitHub itself,
-  through `tests/finish-release-against-github.sh`, on scratch tags it deletes.
+  `tests/fixtures/validate-stacks/`. It passes `caller-workflow-file:
+  fixtures.yml`, so this repository's own `validate.yml` runs never vouch for
+  those jobs. On a branch it also runs both `finish` steps and the staged
+  `upload` step against GitHub itself, through
+  `tests/finish-release-against-github.sh`, on scratch tags it deletes. That
+  job waits for `validate-stacks`, whose cancel jobs would stop it mid-write.
+- forge's tests cover `validate-stacks.yml`'s `already-passed` step against
+  recorded API payloads, so this repository holds no bats suite for it.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
   step id. They run against scratch repositories, a bare repository standing
   in for `origin`, `tests/github-api-stub.py`, and a local pypiserver at the

@@ -63,9 +63,9 @@ jobs:
 
   # validate-stacks.yml with every stack that runs a job, each against its
   # fixture. The hooks job sets up go, vue and terraform, and runs two of this
-  # repository's own hooks. On main, release.yml calls this workflow, and
-  # already-passed skips every job where this tree's pull request passed
-  # validate.yml.
+  # repository's own hooks. This workflow names itself as the caller. No pull
+  # request runs it, so no earlier run vouches for a tree, and every job runs
+  # on main as on a branch.
   validate-stacks:
     uses: ./.github/workflows/validate-stacks.yml
     permissions:
@@ -82,14 +82,16 @@ jobs:
       hooks: '["check-yaml", "end-of-file-fixer"]'
       uv-python: "3.13"
       runs-on: '["ubuntu-26.04"]'
+      caller-workflow-file: fixtures.yml
 
   # noop and dry skip both finish steps. The bats suite answers their requests
   # from a stub that accepts any body. This job sends them to GitHub itself, on
   # scratch tags it deletes on exit, and uploads what staged-build kept to the
   # Go one. It runs only on a branch, so main's release run writes nothing
-  # before it cuts a version.
+  # before it cuts a version. It waits for validate-stacks, whose cancel jobs
+  # would otherwise stop it between creating a scratch release and deleting it.
   finish-against-github:
-    needs: staged-build
+    needs: [staged-build, validate-stacks]
     if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-26.04
     permissions:

@@ -102,7 +102,7 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a Python release pass after a GitHub 5xx in its log | the `release` step's three retries | the tag the failed attempt made in the checkout |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
 | Which checks does this repository's CI run | `validate-stacks.yml` | `stacks`, `components` and `hooks` from the caller's `validate.yml` |
-| Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the passed runs of the caller's `validate.yml` on that tree |
+| Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the caller's passed runs on that tree, found by `caller-workflow-file` |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
 
@@ -367,8 +367,10 @@ jobs:
 Each input is a string, because a called workflow takes no list. So every list
 arrives as JSON.
 
-- **The caller's file is named `validate.yml`.** The concurrency group and
-  `already-passed` both find the caller's runs by that name.
+- **`caller-workflow-file` names the caller's own file, `validate.yml` by
+  default.** The concurrency group and `already-passed` both find the caller's
+  runs by that name. A caller whose pull request runs are not these jobs, such
+  as this repository's fixtures, names its own file.
 - **The `run-name` records what a pull request's run tested.** That run checks
   out the pull request merged into its base. `already-passed` reads that
   merge's sha from the end of the run's title. Without it, a push to main runs
@@ -380,7 +382,8 @@ arrives as JSON.
   hooks that parse compose files.
 - **The hooks job runs every hook in one step**, each in a log group of its
   own. A failed hook gets an annotation naming it. The tflint hooks run in a
-  second step, the only one holding `GITHUB_TOKEN`.
+  second step, the only one with `GITHUB_TOKEN` in its environment. The
+  checkout still keeps the job's token in `.git/config` for every step.
 - **A component's own `runs-on` replaces the input for that component's
   jobs.** `hooks-runs-on` names the labels for the jobs that start no
   container: `already-passed`, the hooks job, `added-findings` and each cancel
@@ -525,7 +528,7 @@ create a release on GitHub itself, on scratch tags the run deletes.
 `python-publish.yml`'s build and upload steps run in the bats suite, against a
 local pypiserver that already holds part of the release. `validate-stacks.yml`
 runs against `tests/fixtures/validate-stacks`, one project for each stack with
-a job.
+a job. Every one of its jobs runs on `main` as on a branch.
 
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,
 uv, twine, and python-semantic-release by its version on PyPI. semantic-release
