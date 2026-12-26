@@ -281,6 +281,7 @@ jobs:
       # OpenBao's CA. The writer reads the password from its environment, so
       # it reaches no argv.
       - name: Log in to the registry with a password from OpenBao
+        id: openbao
         if: steps.plan.outputs.login == 'openbao'
         env:
           OPENBAO_ROLE: ${{ inputs.openbao-role }}
