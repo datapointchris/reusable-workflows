@@ -1,0 +1,22 @@
+# fixtures.yml runs cross-platform.yml's python stack against this project.
+#
+# toml_output imports tomli-w, which only the toml extra installs, so the core
+# imports check has one module it must find unimportable.
+
+[project]
+name = "crossplatform-fixture"
+version = "0.0.0"
+description = "The project fixtures.yml runs cross-platform.yml's python stack against."
+readme = { text = "The project fixtures.yml runs cross-platform.yml's python stack against.", content-type = "text/plain" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+toml = ["tomli-w"]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -1,7 +1,7 @@
 # reusable-workflows
 
-The release job every repository needs, written once and called with `uses:`.
-Three workflows ship:
+The jobs every repository repeats, written once and called with `uses:`.
+Four workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -13,6 +13,9 @@ Three workflows ship:
   only a tag calls it too. On request it builds Go binaries and primes the Go
   module proxy. Called in stages, it builds them beside the caller's gate and
   publishes only once the gate passes.
+- `cross-platform.yml` runs a Go, Python or bash library's suite on each
+  operating system and language version the caller names. Beside it, it
+  cross-compiles Go, and builds and import-checks a Python package.
 
 Copied into each repository, a workflow changes one repository at a time.
 Called by reference, as these are, one release here reaches every caller on its
@@ -97,6 +100,8 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a Go release pass after a GitHub 5xx in its log | the `semrel` step's four attempts | the tags on `origin` before each retry |
 | Why did a Python release pass after a GitHub 5xx in its log | the `release` step's three retries | the tag the failed attempt made in the checkout |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
+| Does this library's suite pass on macOS, Windows and its language floor | `cross-platform.yml` | the caller's `os` and version lists |
+| Does a core module import without the extras | `cross-platform.yml`'s `core-modules` | the package installed alone at the floor |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
 
@@ -324,6 +329,56 @@ A failed gate throws away the build that ran beside it. The artifact lasts a
 day. After that, re-run all the jobs rather than the failed ones, so `build`
 keeps the files again.
 
+## `cross-platform.yml` — a library's suite on each operating system and language version it claims
+
+A library calls it from a `cross-platform.yml` of its own, which its
+`release.yml` gates on beside `validate`:
+
+```yaml
+# .github/workflows/cross-platform.yml
+name: "Cross-platform: Windows, Python 3.11, packaging"
+
+on:
+  pull_request:
+  workflow_call:                               # release.yml calls this on every push to main
+
+permissions:
+  contents: read
+
+jobs:
+  cross-platform:
+    uses: datapointchris/reusable-workflows/.github/workflows/cross-platform.yml@v1
+    with:
+      stack: python
+      os: '["ubuntu-26.04","windows-latest"]'  # Linux, and each leg the history showed a need for
+      python-versions: '["3.11","3.13"]'       # the floor first
+      core-modules: app app.errors             # import with the package installed and no extras
+      extras-modules: app.cli                  # fail to import without its extra
+```
+
+| `stack` | Jobs | Inputs it reads |
+| --- | --- | --- |
+| `go` | `go test` on each `os` and `go-versions` pair: `go build`, `go vet` and `go test -race`. Then `go build` and `go vet` on Linux for each of `targets` | `os`, `go-versions`, `targets` |
+| `python` | `pytest` on each `os` and `python-versions` pair, through `uv run --all-extras`. Then the `core-modules` check, and `uv build` with `twine check` | `os`, `python-versions`, `core-modules`, `extras-modules` |
+| `bash` | `bats tests/` on each `os`, with bats-support and bats-assert in `~/.local/lib` | `os` |
+
+- **`os` is Linux alone unless the caller names more.** A macOS or Windows leg
+  earns its place by code only that platform runs, unmocked, or by a failure
+  in its history that only that platform showed. A leg whose tests patch the
+  platform runs the same code as Linux.
+- **`floor` in `go-versions` is the Go that `go.mod` gives**, its `toolchain`
+  line where it has one. `stable` is the newest release.
+- **The `core-modules` check installs the package alone at the first of
+  `python-versions`.** Each of `core-modules` must import, and each of
+  `extras-modules` must fail with `ImportError`. The suite cannot catch a stray
+  import of an extra, because the dev group installs every extra.
+- **It runs on GitHub-hosted runners only**, so it takes no `runs-on`. macOS
+  and Windows have no self-hosted pool.
+- **A `stack` it does not run fails the run**, rather than skipping every job.
+- **A check that no input carries stays a job of the caller's own**, beside the
+  call: a fuzz target, an install script, a grep for constructs the
+  language's floor lacks.
+
 ## A release retries a GitHub 5xx inside the run before it fails
 
 `go-semantic-release.yml` runs semantic-release up to four times, 15, 30 and
@@ -451,16 +506,17 @@ gh release view -R datapointchris/reusable-workflows   # the release v1 points a
 released as 2.0.0 and moves `v2`, and `v1` stays where it was. A re-run that
 finishes an older release's failed attempt never moves `v1` back onto it.
 
-Every push runs both release workflows against the projects under
-`tests/fixtures`: on a branch before it merges, and on `main` before a version
-is cut. The Python workflow computes a release without writing one. The Go
+Every push runs both release workflows, and each stack of `cross-platform.yml`,
+against the projects under `tests/fixtures`: on a branch before it merges, and
+on `main` before a version is cut. The Python workflow computes a release without writing one. The Go
 workflow builds a goreleaser snapshot. On a branch, both finish steps also
 create a release on GitHub itself, on scratch tags the run deletes.
 `python-publish.yml`'s build and upload steps run in the bats suite, against a
 local pypiserver that already holds part of the release.
 
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,
-uv, twine, and python-semantic-release by its version on PyPI. semantic-release
+uv, twine, bats and its two helpers, and python-semantic-release by its version
+on PyPI. semantic-release
 and each of its plugins are downloaded from their GitHub releases and checked
 against a sha256 in the workflow. So semantic-release never asks its plugin
 registry for a plugin. That registry serves both the plugin and its checksum.
