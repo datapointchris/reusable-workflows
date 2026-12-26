@@ -7,9 +7,9 @@ README says what each one does and what a caller writes.
 ## Layout
 
 - `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
-  `go-semantic-release.yml`, `image-build.yml`, `delete-run-artifact.yml` and
-  `docs-deploy.yml` are the product. Each carries its inputs and outputs under
-  `on.workflow_call`.
+  `go-semantic-release.yml`, `image-build.yml`, `delete-run-artifact.yml`,
+  `docs-deploy.yml` and `cross-platform.yml` are the product. Each carries its
+  inputs and outputs under `on.workflow_call`.
 - `.github/workflows/validate-stacks.yml` is the product too, and forge renders
   it whole. `forge repos plan shared-validate` exits 1 where the committed file
   differs from forge's render, and `forge repos apply shared-validate` rewrites
@@ -23,7 +23,9 @@ README says what each one does and what a caller writes.
   those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
   on each buildx driver, pushing to a fixture package on ghcr.io, which it
   prunes. A third call checks `ref` and `context-artifact`. It builds
-  `tests/fixtures/docs` through `docs-deploy.yml`. On a branch it also runs both `finish` steps and the staged `upload`
+  `tests/fixtures/docs` through `docs-deploy.yml`. It runs each stack of
+  `cross-platform.yml` against its project under
+  `tests/fixtures/cross-platform/`. On a branch it also runs both `finish` steps and the staged `upload`
   step against GitHub itself, through `tests/finish-release-against-github.sh`,
   on scratch tags it deletes. That job waits for `validate-stacks`, whose
   cancel jobs would stop it mid-write. Once that job passes, or on main where
@@ -159,7 +161,10 @@ where its tool is pinned:
   goreleaser release, so a goreleaser bump checks them again.
 - uv by the `VERSION` of the "Download uv" step, which checks each Linux
   build against its sha256. Both Python workflows carry the same download
-  step, and the two move together.
+  step, and the two move together. `cross-platform.yml` runs on macOS and
+  Windows too, which that step does not download for. So it installs uv
+  through setup-uv's `version`, which a regeneration rewrites from the
+  toolchain declaration.
 - uv in `docs-deploy.yml` by the `version:` on its setup-uv step. A
   regeneration rewrites that input to the declared uv, as it does in
   `validate.yml`, so the docs build follows the declaration with no commit
@@ -167,7 +172,12 @@ where its tool is pinned:
 - python-semantic-release by `--from python-semantic-release==<version>` on
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.
-- twine by `--from twine==<version>` in `python-publish.yml`'s check step.
+- twine by `--from twine==<version>` in `python-publish.yml`'s check step, and
+  again in `cross-platform.yml`'s `python-build` job. The two move together.
+- bats, bats-support and bats-assert by the `<name>_version` and
+  `<name>_commit` lines of `cross-platform.yml`'s "Install bats and its
+  helpers" step. A regeneration rewrites them from the toolchain declaration,
+  as it rewrites the same lines in the generated `validate.yml`.
 - BuildKit, for the `docker-container` driver, by the `image=` reference in
   `image-build.yml`'s setup-buildx-action `driver-opts`, by version and
   digest. The `docker` driver runs the BuildKit inside the runner's daemon.
@@ -216,6 +226,11 @@ Their tools run locally against the fixtures:
   empty.
 - `goreleaser release --snapshot --clean` in `tests/fixtures/go`, with
   the goreleaser `go-semantic-release.yml` pins. The snapshot uploads nothing.
+- Each `run:` of `cross-platform.yml`, from its stack's directory under
+  `tests/fixtures/cross-platform/`, with the step's `env:` set by hand.
+  `yq '.jobs.<job>.steps[<n>].run'` prints one. Only the runner's own
+  platform runs. The Python runs leave a `uv.lock`, a `.venv` and a `dist/`
+  in the fixture, and none is committed.
 
 The `semrel` step returns no version, and does not fail, on any exit code from
 60 to 69. That covers both "no release needed" and a run off the release

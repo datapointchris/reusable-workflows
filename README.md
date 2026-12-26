@@ -1,7 +1,7 @@
 # reusable-workflows
 
-The release, validation, image and docs jobs every repository needs, written
-once and called with `uses:`. These workflows ship:
+The release, validation, image, docs and cross-platform test jobs every repository
+needs, written once and called with `uses:`. These workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -13,6 +13,9 @@ once and called with `uses:`. These workflows ship:
   only a tag calls it too. On request it builds Go binaries and primes the Go
   module proxy. Called in stages, it builds them beside the caller's gate and
   publishes only once the gate passes.
+- `cross-platform.yml` runs a Go, Python or bash library's suite on each
+  operating system and language version the caller names. Beside it, it
+  cross-compiles Go, and builds and import-checks a Python package.
 - `docs-deploy.yml` builds a MkDocs site under a pinned uv and uploads it as
   the `site` artifact. On request it also pushes the site to the `gh-pages`
   branch.
@@ -110,6 +113,8 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a Go release pass after a GitHub 5xx in its log | the `semrel` step's four attempts | the tags on `origin` before each retry |
 | Why did a Python release pass after a GitHub 5xx in its log | the `release` step's three retries | the tag the failed attempt made in the checkout |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
+| Does this library's suite pass on macOS, Windows and its language floor | `cross-platform.yml` | the caller's `os` and version lists |
+| Does a core module import without the extras | `cross-platform.yml`'s `core-modules` | the package installed alone at the floor |
 | How does a docs site reach the docs hub | `docs-deploy.yml`, `deploy-target: artifact` | the `site` artifact in the caller's run |
 | How does a docs site reach GitHub Pages | `deploy-target: gh-pages` | `mkdocs.yml` in `directory`, on the default branch |
 | Why did a docs run push nothing to GitHub Pages | the gh-pages step's notice | the commit `gh-pages` last published |
@@ -419,6 +424,59 @@ arrives as JSON.
   carries them.
 - **Every Go build runs with `GOFLAGS=-trimpath`**, so a build cache restored
   on another runner finds the same keys.
+
+## `cross-platform.yml` — a library's suite on each operating system and language version it claims
+
+A library calls it from a `cross-platform.yml` of its own, which its
+`release.yml` gates on beside `validate`:
+
+```yaml
+# .github/workflows/cross-platform.yml
+name: "Cross-platform: Windows, Python 3.11, packaging"
+
+on:
+  pull_request:
+  workflow_call:                               # release.yml calls this on every push to main
+
+permissions:
+  contents: read
+
+jobs:
+  cross-platform:
+    uses: datapointchris/reusable-workflows/.github/workflows/cross-platform.yml@v1
+    with:
+      stack: python
+      os: '["ubuntu-26.04","windows-latest"]'  # Linux, and each leg the history showed a need for
+      python-versions: '["3.11","3.13"]'       # the floor first
+      core-modules: app app.errors             # import with the package installed and no extras
+      extras-modules: app.cli                  # fail to import without its extra
+```
+
+| `stack` | Jobs | Inputs it reads |
+| --- | --- | --- |
+| `go` | `go test` on each `os` and `go-versions` pair: `go build`, `go vet` and `go test -race`. Then `go build` and `go vet` on Linux for each of `targets` | `os`, `go-versions`, `targets` |
+| `python` | `pytest` on each `os` and `python-versions` pair, through `uv run --all-extras`. Then the `core-modules` check, and `uv build` with `twine check` | `os`, `python-versions`, `core-modules`, `extras-modules` |
+| `bash` | `bats tests/` on each `os`, with bats-support and bats-assert in `~/.local/lib` | `os` |
+
+- **`os` is Linux alone unless the caller names more.** A macOS or Windows leg
+  earns its place by code only that platform runs, unmocked, or by a failure
+  in its history that only that platform showed. A leg whose tests patch the
+  platform runs the same code as Linux.
+- **`floor` in `go-versions` is the Go that `go.mod` gives**, its `toolchain`
+  line where it has one. Any other entry goes to setup-go as its version, such
+  as `stable`, `oldstable` or `1.25`. setup-go fails a leg whose entry it
+  cannot resolve.
+- **The `core-modules` check installs the package alone at the first of
+  `python-versions`.** Each of `core-modules` must import. Each of
+  `extras-modules` must exist, and fail to import for want of a module outside
+  the package. The suite runs with `--all-extras`, so it cannot catch a core
+  module that imports an extra.
+- **It runs on GitHub-hosted runners only**, so it takes no `runs-on`. macOS
+  and Windows have no self-hosted pool.
+- **A `stack` it does not run fails the run**, rather than skipping every job.
+- **A check that no input carries stays a job of the caller's own**, beside the
+  call: a fuzz target, an install script, a grep for constructs the
+  language's floor lacks.
 
 ## `image-build.yml` — an image built on the runner's own Docker daemon, its layers cached in the registry
 
@@ -791,9 +849,9 @@ gh release view -R datapointchris/reusable-workflows   # the release v1 points a
 released as 2.0.0 and moves `v2`, and `v1` stays where it was. A re-run that
 finishes an older release's failed attempt never moves `v1` back onto it.
 
-Every push runs both release workflows against the projects under
-`tests/fixtures`: on a branch before it merges, and on `main` before a version
-is cut. The Python workflow computes a release without writing one. The Go
+Every push runs both release workflows, and each stack of `cross-platform.yml`,
+against the projects under `tests/fixtures`: on a branch before it merges, and
+on `main` before a version is cut. The Python workflow computes a release without writing one. The Go
 workflow builds a goreleaser snapshot. On a branch, both finish steps also
 create a release on GitHub itself, on scratch tags the run deletes.
 `python-publish.yml`'s build and upload steps run in the bats suite, against a
@@ -815,8 +873,9 @@ artifact and runs each image. The bats suite runs the step that
 reads OpenBao through the login script, against a stand-in.
 
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,
-uv, twine, python-semantic-release by its version on PyPI, and the BuildKit
-image the `docker-container` driver starts. semantic-release
+uv, twine, bats and its two helpers, python-semantic-release by its version on
+PyPI, and the BuildKit image the `docker-container` driver starts.
+semantic-release
 and each of its plugins are downloaded from their GitHub releases and checked
 against a sha256 in the workflow. So semantic-release never asks its plugin
 registry for a plugin. That registry serves both the plugin and its checksum.
