@@ -1,0 +1,611 @@
+name: webapp-deploy
+
+# Ships a web app's release to the host that runs it, in one of two modes.
+#
+# deploy pushes the deploy directory: the caller's compose file with each image
+# it names pinned to a digest, as an ORAS artifact a deploy receiver pulls by
+# version. It runs after the caller's image builds, in the same run.
+#
+# redeploy sends the deploy webhook the newest finished run of the caller's
+# release workflow at this commit, signed with the caller's secret, so the
+# receiver deploys that release again with no new commit.
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: deploy or redeploy.
+        type: string
+        required: true
+      runs-on:
+        description: >-
+          A Linux x64 runner, as JSON: '"ubuntu-26.04"', or
+          '["self-hosted","<label>"]' for a pool.
+        type: string
+        default: '"ubuntu-26.04"'
+      deploy-directory:
+        description: >-
+          deploy: where the deploy directory goes, as a registry path without a
+          tag, such as ghcr.io/<owner>/<app>/deploy or <host:port>/<app>/deploy.
+        type: string
+        default: ""
+      images:
+        description: >-
+          deploy: the image lines to pin, one <name>=<reference> a line. <name>
+          is the whole value of one image line in the compose file, such as
+          <app>-api or ghcr.io/<owner>/<app>-api:latest. <reference> is
+          <repository>:<tag> or <repository>@sha256:<digest>, and the line
+          becomes <repository>@<the digest the registry resolves it to>. A line
+          no pin names stays as written, and fails the render where it names
+          neither a tag nor a digest.
+        type: string
+        default: ""
+      version:
+        description: >-
+          deploy: the tag the deploy directory is pushed under. Empty takes
+          sha- and the commit's first 12 characters, the version a receiver
+          works out from the run's head commit.
+        type: string
+        default: ""
+      compose-file:
+        description: >-
+          deploy: the compose file, a path from the checkout's root. The
+          artifact holds it under its base name.
+        type: string
+        default: docker-compose.yml
+      plain-http:
+        description: >-
+          deploy: speak plain HTTP to the registry, as a homelab registry serves.
+        type: boolean
+        default: false
+      registry:
+        description: >-
+          deploy: a registry, as host:port, that the push logs in to with a
+          password from OpenBao. Empty logs in to ghcr.io with the job's token
+          where the deploy directory is there, and to nothing otherwise.
+        type: string
+        default: ""
+      registry-username:
+        description: >-
+          deploy: the account that pushes to registry.
+        type: string
+        default: ""
+      openbao-registry-password:
+        description: >-
+          deploy: where OpenBao holds that account's password, as
+          <path>#<field>, such as github/data/<repo>/registry#password.
+        type: string
+        default: ""
+      openbao-role:
+        description: >-
+          deploy: the OpenBao role the job logs in as, to read the registry
+          password.
+        type: string
+        default: ""
+      webhook-url:
+        description: >-
+          redeploy: the deploy receiver's webhook, which checks the payload's
+          signature.
+        type: string
+        default: ""
+      release-workflow:
+        description: >-
+          redeploy: the caller's workflow file whose run the receiver deploys,
+          such as release.yml. The payload names it as the run's path.
+        type: string
+        default: release.yml
+      jobs-the-receiver-also-requires:
+        description: >-
+          redeploy: a JSON array of job names, as the Actions jobs API names
+          them, that the deploy receiver requires beside the deploy job, such
+          as a browser test. Where this commit's run succeeded, redeploy sends
+          the newest finished run on its branch, numbered at or below it, in
+          which the deploy job and each named job succeeded.
+        type: string
+        default: "[]"
+    secrets:
+      WEBHOOK_SECRET:
+        description: >-
+          redeploy: the key the payload's X-Hub-Signature-256 is an HMAC-SHA256
+          under.
+        required: false
+    outputs:
+      deploy-directory:
+        description: >-
+          deploy: the pushed deploy directory, as
+          <deploy-directory>@sha256:<digest>.
+        value: ${{ jobs.deploy.outputs.deploy-directory }}
+      compose-sha256:
+        description: >-
+          deploy: the sha256 of the compose file the deploy directory holds.
+        value: ${{ jobs.deploy.outputs.compose-sha256 }}
+      release-run:
+        description: >-
+          redeploy: the run sent, as JSON with its id, conclusion, head_branch
+          and head_sha.
+        value: ${{ jobs.redeploy.outputs.release-run }}
+
+# No permissions block, so each job holds what the calling job grants and
+# nothing more. deploy needs contents: read, then packages: write to push to
+# ghcr.io, or id-token: write to read from OpenBao. redeploy needs actions:
+# read.
+
+jobs:
+  # A mode other than redeploy runs this job, so a misspelt mode fails here
+  # rather than skipping both jobs green.
+  #
+  # Receivers and the redeploy walk find this job by its name, so renaming it
+  # breaks every caller. The redeploy job's DEPLOY_JOB_NAME holds it too.
+  deploy:
+    name: Push the deploy directory
+    if: inputs.mode != 'redeploy'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    # A registry that takes the connection and never answers fails the job
+    # here, rather than at Actions' six-hour default.
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      deploy-directory: ${{ steps.push.outputs.deploy-directory }}
+      compose-sha256: ${{ steps.push.outputs.compose-sha256 }}
+    steps:
+      # Every check runs before anything is fetched, so a wrong input fails in
+      # seconds and names itself. The registry logins land in the job's own
+      # directory rather than the runner's, so nothing after the job reads
+      # them.
+      - name: Check the inputs, and work out the version, the pins and the login
+        id: plan
+        env:
+          MODE: ${{ inputs.mode }}
+          DEPLOY_DIRECTORY: ${{ inputs.deploy-directory }}
+          IMAGES: ${{ inputs.images }}
+          VERSION: ${{ inputs.version }}
+          REGISTRY: ${{ inputs.registry }}
+          REGISTRY_USERNAME: ${{ inputs.registry-username }}
+          REGISTRY_PASSWORD_LOCATION: ${{ inputs.openbao-registry-password }}
+          OPENBAO_ROLE: ${{ inputs.openbao-role }}
+        run: |
+          failed=false
+          fail() {
+            echo "::error::$1"
+            failed=true
+          }
+
+          [ "$MODE" = deploy ] || fail "mode is '$MODE', where deploy or redeploy was expected"
+
+          if [[ ! $DEPLOY_DIRECTORY =~ ^[a-z0-9][^[:space:]@]*/[^[:space:]@:/]+$ ]]; then
+            fail "deploy-directory is '$DEPLOY_DIRECTORY', where a registry path with no tag, such as ghcr.io/<owner>/<app>/deploy, was expected"
+          fi
+
+          # One pin a line, as name, repository and reference, separated by tabs.
+          pins=''
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [ -n "$line" ] || continue
+            name=${line%%=*}
+            reference=${line#*=}
+            if [ "$name" = "$line" ] || [ -z "$name" ] || [[ $name =~ [[:space:]] ]]; then
+              fail "images line '$line' is not <name>=<reference>"
+            elif [[ $reference =~ ^[a-z0-9][^[:space:]@]*@sha256:[0-9a-f]{64}$ ]]; then
+              pins+="$name"$'\t'"${reference%@*}"$'\t'"$reference"$'\n'
+            elif [[ $reference =~ ^[a-z0-9][^[:space:]@]*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+              pins+="$name"$'\t'"${reference%:*}"$'\t'"$reference"$'\n'
+            else
+              fail "images line '$line' names '$reference', where <repository>:<tag> or <repository>@sha256:<digest> was expected"
+            fi
+          done <<< "$IMAGES"
+          [ -n "$pins" ] || fail "images names no image line to pin, so the deploy directory would pin nothing this release built"
+
+          version=${VERSION:-sha-${GITHUB_SHA::12}}
+          [[ $version =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || fail "version '$version' is not a tag"
+
+          if [ -n "$REGISTRY" ]; then
+            login=openbao
+            [[ $DEPLOY_DIRECTORY == "$REGISTRY"/* ]] ||
+              fail "deploy-directory $DEPLOY_DIRECTORY is not on registry $REGISTRY, so the login would not reach the push"
+            [ -n "$REGISTRY_USERNAME" ] || fail "a push to $REGISTRY needs registry-username"
+            [[ $REGISTRY_PASSWORD_LOCATION =~ ^[^#]+#.+$ ]] ||
+              fail "a push to $REGISTRY needs openbao-registry-password as <path>#<field>"
+            [ -n "$OPENBAO_ROLE" ] || fail "a push to $REGISTRY needs openbao-role, to read its password"
+          elif [ "${DEPLOY_DIRECTORY%%/*}" = ghcr.io ]; then
+            login=github
+          else
+            login=none
+          fi
+
+          [ "$failed" = false ] || exit 1
+
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/webapp-deploy-docker" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/webapp-deploy-docker"
+          echo '{}' > "$RUNNER_TEMP/webapp-deploy-docker/config.json"
+          {
+            echo "version=$version"
+            echo "login=$login"
+            printf 'pins<<PINS_END\n%sPINS_END\n' "$pins"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Pinned by version and by the SHA-256 its release publishes for the
+      # linux asset. A bump edits both.
+      - name: Install ORAS
+        id: oras
+        env:
+          ORAS_VERSION: 1.4.0
+          ORAS_SHA256: d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
+        run: |
+          curl -fsSL --retry 5 --retry-delay 20 -o "$RUNNER_TEMP/oras.tar.gz" \
+            "https://github.com/oras-project/oras/releases/download/v$ORAS_VERSION/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
+          echo "$ORAS_SHA256  $RUNNER_TEMP/oras.tar.gz" | sha256sum -c --quiet -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/oras.tar.gz" -C "$RUNNER_TEMP/bin" oras
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # ORAS reads the login from the config file, so no login call sends the
+      # token anywhere first.
+      - name: Log in to ghcr.io with the job's token
+        if: steps.plan.outputs.login == 'github'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          config="$DOCKER_CONFIG/config.json"
+          AUTH=$auth jq '.auths["ghcr.io"].auth = env.AUTH' "$config" > "$config.new"
+          mv "$config.new" "$config"
+
+      # The login is this repository's release/with-openbao-login, a copy of
+      # the one script every job logs in to OpenBao through. It is read at the
+      # commit this workflow runs from, into the job's temporary directory.
+      - name: Fetch the OpenBao login at this workflow's commit
+        if: steps.plan.outputs.login == 'openbao'
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ -z "$WORKFLOW_REPOSITORY" ] || [ -z "$WORKFLOW_SHA" ]; then
+            echo "::error::the job context names no workflow repository or commit, so there is no login script to fetch"
+            exit 1
+          fi
+          curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 -o "$RUNNER_TEMP/with-openbao-login" \
+            "https://raw.githubusercontent.com/$WORKFLOW_REPOSITORY/$WORKFLOW_SHA/release/with-openbao-login"
+          chmod 700 "$RUNNER_TEMP/with-openbao-login"
+
+      # One login as the caller's role reads the registry password, masks it,
+      # and revokes its token when the writer ends. BAO_ADDR comes from the
+      # runner's environment, and BAO_CACERT too where the system trust lacks
+      # OpenBao's CA. The writer reads the password from its environment, so
+      # it reaches no argv.
+      - name: Log in to the registry with a password from OpenBao
+        id: openbao
+        if: steps.plan.outputs.login == 'openbao'
+        env:
+          OPENBAO_ROLE: ${{ inputs.openbao-role }}
+          REGISTRY: ${{ inputs.registry }}
+          REGISTRY_USERNAME: ${{ inputs.registry-username }}
+          REGISTRY_PASSWORD_LOCATION: ${{ inputs.openbao-registry-password }}
+        run: |
+          write_login=$(
+            cat << 'WRITER'
+          set -euo pipefail
+          umask 077
+          auth=$(printf '%s:%s' "$REGISTRY_USERNAME" "$REGISTRY_PASSWORD" | base64 -w0)
+          printf '::add-mask::%s\n' "$auth"
+          config="$DOCKER_CONFIG/config.json"
+          AUTH=$auth jq '.auths[env.REGISTRY].auth = env.AUTH' "$config" > "$config.new"
+          mv "$config.new" "$config"
+          echo "Logged in to $REGISTRY as $REGISTRY_USERNAME"
+          WRITER
+          )
+          "$RUNNER_TEMP/with-openbao-login" --role "$OPENBAO_ROLE" \
+            --secret "REGISTRY_PASSWORD=$REGISTRY_PASSWORD_LOCATION" -- bash -c "$write_login"
+
+      # A published version is never replaced, so a re-run reads what the first
+      # run pushed and accepts it only where it holds these bytes. Only "not
+      # found" pushes, so a registry error never pushes a published version
+      # anew. What a receiver reads is the tag, so the tag is what is read
+      # back.
+      - name: Pin the images, push the deploy directory and pull it back
+        id: push
+        env:
+          DEPLOY_DIRECTORY: ${{ inputs.deploy-directory }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          PINS: ${{ steps.plan.outputs.pins }}
+          COMPOSE_FILE: ${{ inputs.compose-file }}
+          PLAIN_HTTP: ${{ inputs.plain-http }}
+        run: |
+          die() {
+            echo "::error::$1"
+            exit 1
+          }
+          # A line on stdout, and in the run's summary.
+          report() {
+            echo "$1"
+            echo "$1" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          [ -f "$COMPOSE_FILE" ] || die "compose-file $COMPOSE_FILE is not a file in the checkout"
+          file=$(basename "$COMPOSE_FILE")
+          deploy="$DEPLOY_DIRECTORY:$VERSION"
+          oras_flags=(--registry-config "$DOCKER_CONFIG/config.json")
+          [ "$PLAIN_HTTP" != true ] || oras_flags+=(--plain-http)
+
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/rendered" "$work/published" "$work/pulled"
+          rendered="$work/rendered/$file"
+
+          # The registry resolves each reference, so a pin names what it holds.
+          : > "$work/pins"
+          while IFS=$'\t' read -r name repository reference; do
+            [ -n "$name" ] || continue
+            digest=$(oras resolve "${oras_flags[@]}" "$reference") ||
+              die "$reference does not resolve, so the image line $name has no digest to pin"
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || die "$reference resolved to '$digest', which is not a sha256 digest"
+            printf '%s\t%s\n' "$name" "$repository@$digest" >> "$work/pins"
+          done <<< "$PINS"
+
+          # Each pin replaces the one image line whose whole value it names,
+          # keeping the line's indent. A line no pin names stays as written,
+          # unless it names neither a tag nor a digest, which the host would
+          # pull as whatever :latest is then.
+          awk -F '\t' '
+            FNR == NR { pin[$1] = $2; next }
+            match($0, /^[[:space:]]+image:[[:space:]]*/) {
+              value = substr($0, RLENGTH + 1)
+              sub(/[[:space:]]+$/, "", value)
+              if (value in pin) {
+                if (used[value]++) {
+                  printf "%s names %s on more than one image line\n", FILENAME, value > "/dev/stderr"
+                  failed = 1
+                }
+                $0 = substr($0, 1, RLENGTH) pin[value]
+              } else {
+                last = value
+                sub(/.*\//, "", last)
+                if (value !~ /@/ && last !~ /:/) {
+                  printf "%s names %s with neither a tag nor a digest, and no pin names it\n", FILENAME, value > "/dev/stderr"
+                  failed = 1
+                }
+              }
+            }
+            { print }
+            END {
+              for (name in pin) {
+                if (!(name in used)) {
+                  printf "%s has no image line reading %s\n", FILENAME, name > "/dev/stderr"
+                  failed = 1
+                }
+              }
+              exit failed
+            }
+          ' "$work/pins" "$COMPOSE_FILE" > "$rendered" || die "$COMPOSE_FILE does not render against the pins in images"
+
+          # One file under its base name, byte for byte the render, or the pull
+          # is not this release.
+          same_as_rendered() {
+            [ "$(ls -A "$1")" = "$file" ] && cmp -s "$rendered" "$1/$file"
+          }
+
+          if published=$(oras resolve "${oras_flags[@]}" "$deploy" 2> "$work/resolve.err"); then
+            oras pull "${oras_flags[@]}" --no-tty --output "$work/published" "$DEPLOY_DIRECTORY@$published" > /dev/null ||
+              die "pulling the published $DEPLOY_DIRECTORY@$published failed"
+            same_as_rendered "$work/published" ||
+              die "$deploy is already published as $published with other bytes, and a published version is never replaced"
+            report "\`$deploy\` is already published with these bytes, so nothing is pushed"
+            pushed=$published
+          elif grep -qF "$deploy: not found" "$work/resolve.err"; then
+            created=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ "$GITHUB_SHA") ||
+              die "the checkout holds no commit $GITHUB_SHA"
+            pushed=$(cd "$work/rendered" && oras push "${oras_flags[@]}" --no-tty --format go-template='{{.digest}}' \
+              --artifact-type application/vnd.docker.compose.project \
+              --annotation "org.opencontainers.image.created=$created" \
+              --annotation "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --annotation "org.opencontainers.image.version=$VERSION" \
+              "$deploy" "$file:application/vnd.docker.compose.file+yaml") ||
+              die "pushing $deploy failed"
+          else
+            cat "$work/resolve.err" >&2
+            die "could not read whether $deploy is published"
+          fi
+          [[ $pushed =~ ^sha256:[0-9a-f]{64}$ ]] || die "oras answered '$pushed' rather than a digest"
+
+          # ghcr.io answered "not found" for a tag 0.5 seconds after its push
+          # landed, in this repository's fixtures run 51879887328 on 2026-12-26.
+          # So the read-back waits up to 30 seconds for the tag to appear, and
+          # stops at once on any other error.
+          for ((attempt = 1; ; attempt++)); do
+            tagged=$(oras resolve "${oras_flags[@]}" "$deploy" 2> "$work/resolve.err") && break
+            if [ "$attempt" -ge 10 ] || ! grep -qF "$deploy: not found" "$work/resolve.err"; then
+              cat "$work/resolve.err" >&2
+              die "$deploy does not resolve after the push"
+            fi
+            sleep 3
+          done
+          [ "$tagged" = "$pushed" ] || die "$deploy resolves to $tagged, not the $pushed this run pushed"
+          oras pull "${oras_flags[@]}" --no-tty --output "$work/pulled" "$deploy" > /dev/null ||
+            die "pulling $deploy back failed"
+          same_as_rendered "$work/pulled" || die "$deploy does not pull back byte-identical to the $file rendered here"
+
+          sha256=$(sha256sum "$rendered" | cut -d' ' -f1)
+          report "\`$deploy\` is published as \`$DEPLOY_DIRECTORY@$pushed\`, holding $file with sha256 \`$sha256\`, and pulls back byte-identical"
+          {
+            echo
+            echo '```yaml'
+            cat "$rendered"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "deploy-directory=$DEPLOY_DIRECTORY@$pushed"
+            echo "compose-sha256=$sha256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Remove the registry login
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/webapp-deploy-docker"
+
+  redeploy:
+    name: Send the release run to the deploy webhook
+    if: inputs.mode == 'redeploy'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      release-run: ${{ steps.release.outputs.run }}
+    steps:
+      - name: Check the inputs
+        id: plan
+        env:
+          WEBHOOK_URL: ${{ inputs.webhook-url }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
+          ALSO_REQUIRED: ${{ inputs.jobs-the-receiver-also-requires }}
+        run: |
+          failed=false
+          fail() {
+            echo "::error::$1"
+            failed=true
+          }
+          [[ $WEBHOOK_URL =~ ^https?://[^[:space:]]+$ ]] || fail "webhook-url is '$WEBHOOK_URL', where the receiver's URL was expected"
+          [ -n "$WEBHOOK_SECRET" ] || fail "the calling job passes no WEBHOOK_SECRET, so the payload cannot be signed"
+          [[ $RELEASE_WORKFLOW =~ ^[A-Za-z0-9_.-]+\.ya?ml$ ]] || fail "release-workflow is '$RELEASE_WORKFLOW', where a workflow file name was expected"
+          jq -e 'type == "array" and all(.[]; type == "string")' <<< "$ALSO_REQUIRED" > /dev/null 2>&1 ||
+            fail "jobs-the-receiver-also-requires is not a JSON array of job names"
+          [ "$failed" = false ] || exit 1
+
+      # A run whose push changed nothing the images read skips the deploy job,
+      # and the host keeps the release an earlier run built. So where this
+      # commit's run succeeded, the walk goes back to the newest run that
+      # pushed a deploy directory. A failed run is sent as it is. The token
+      # reaches curl on stdin, never on its command line.
+      - name: Find this commit's newest finished release run
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
+          ALSO_REQUIRED: ${{ inputs.jobs-the-receiver-also-requires }}
+          # The deploy job's name. The jobs API lists that job of a call as
+          # <calling job's name> / <this name>. A run from before the caller
+          # switched to this workflow lists it under this name alone.
+          DEPLOY_JOB_NAME: Push the deploy directory
+        run: |
+          die() {
+            echo "::error::$1"
+            exit 1
+          }
+          api() {
+            curl -fsS --connect-timeout 10 --max-time 30 --retry 2 -H @- \
+              -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1" <<< "Authorization: Bearer $GH_TOKEN"
+          }
+          runs_of_release="actions/workflows/$RELEASE_WORKFLOW/runs"
+
+          body=$(api "$runs_of_release?head_sha=$GITHUB_SHA&status=completed&per_page=1") ||
+            die "the finished runs of $RELEASE_WORKFLOW went unread"
+          run=$(jq -c '.workflow_runs[0] // empty | {id, run_number, conclusion, head_branch, head_sha}' <<< "$body")
+          [ -n "$run" ] || die "$GITHUB_SHA has no finished $RELEASE_WORKFLOW run, so it has no release to deploy again"
+          echo "This commit's newest finished $RELEASE_WORKFLOW run: $run"
+
+          # The walk reads at most 30 runs' jobs. A receiver deploys nothing
+          # from a run that skipped, failed or cancelled the deploy job or a
+          # job in jobs-the-receiver-also-requires, so the walk goes on past it.
+          if [ "$(jq -r .conclusion <<< "$run")" = success ]; then
+            number=$(jq -r .run_number <<< "$run")
+            branch=$(jq -r .head_branch <<< "$run")
+            branch_query=$(jq -rn --arg branch "$branch" '$branch | @uri')
+            found=''
+            read_runs=0
+            for ((page = 1; page <= 10; page++)); do
+              body=$(api "$runs_of_release?branch=$branch_query&status=completed&per_page=100&page=$page") ||
+                die "page $page of the finished $RELEASE_WORKFLOW runs on $branch went unread"
+              candidates=$(jq -c --argjson number "$number" \
+                '[.workflow_runs[] | select(.run_number <= $number)] | sort_by(-.run_number) | .[] | {id, run_number, conclusion, head_branch, head_sha}' <<< "$body")
+              while IFS= read -r candidate; do
+                [ -n "$candidate" ] || continue
+                [ "$read_runs" -lt 30 ] ||
+                  die "none of the 30 newest finished $RELEASE_WORKFLOW runs on $branch, up to run number $number, succeeded in '$DEPLOY_JOB_NAME' and each job in jobs-the-receiver-also-requires"
+                read_runs=$((read_runs + 1))
+                id=$(jq -r .id <<< "$candidate")
+                jobs=$(api "actions/runs/$id/jobs?filter=latest&per_page=100") || die "the jobs of run $id went unread"
+                if jq -e --arg deploy "$DEPLOY_JOB_NAME" --argjson names "$ALSO_REQUIRED" '
+                  any(.jobs[]; (.name == $deploy or (.name | endswith(" / " + $deploy))) and .conclusion == "success")
+                  and ([$names[] as $name | [.jobs[] | select(.name == $name)] | length == 1 and .[0].conclusion == "success"] | all)' \
+                  <<< "$jobs" > /dev/null; then
+                  found=$candidate
+                  break
+                fi
+                echo "Run $id did not succeed in '$DEPLOY_JOB_NAME' and each job in jobs-the-receiver-also-requires, so the walk goes on past it"
+              done <<< "$candidates"
+              [ -z "$found" ] || break
+              [ "$(jq '.workflow_runs | length' <<< "$body")" -ge 100 ] || break
+            done
+            [ -n "$found" ] ||
+              die "no finished $RELEASE_WORKFLOW run on $branch, up to run number $number, succeeded in '$DEPLOY_JOB_NAME' and each job in jobs-the-receiver-also-requires"
+            run=$found
+          fi
+
+          run=$(jq -c '{id, conclusion, head_branch, head_sha}' <<< "$run")
+          echo "Release run: $run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      # The payload is what GitHub sends for that run's workflow_run.completed,
+      # cut to what a receiver reads. The key reaches openssl on stdin rather
+      # than on a command line, where the runner's process table would show
+      # it. openssl dgst -hmac takes it on the command line, and -hmac-env
+      # arrived only in OpenSSL 4.0, so the HMAC is RFC 2104's two SHA-256
+      # digests, built here.
+      - name: Send the run to the deploy webhook, signed
+        id: deliver
+        env:
+          RELEASE_RUN: ${{ steps.release.outputs.run }}
+          RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
+          WEBHOOK_URL: ${{ inputs.webhook-url }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+        run: |
+          # Usage: hex < bytes
+          hex() {
+            od -An -v -tx1 | tr -d ' \n'
+          }
+          # The HMAC-SHA256 of stdin under WEBHOOK_SECRET, in hex. A key longer
+          # than SHA-256's 64-byte block is replaced by its digest, and a
+          # shorter one is padded with zero bytes.
+          hmac_sha256() {
+            local key i byte inner_pad='' outer_pad='' inner
+            key=$(printf '%s' "$WEBHOOK_SECRET" | hex)
+            if [ "${#key}" -gt 128 ]; then
+              key=$(printf '%s' "$WEBHOOK_SECRET" | openssl dgst -sha256 -binary | hex)
+            fi
+            while [ "${#key}" -lt 128 ]; do
+              key+=00
+            done
+            for ((i = 0; i < 128; i += 2)); do
+              byte=$((16#${key:i:2}))
+              printf -v inner_pad '%s\\x%02x' "$inner_pad" $((byte ^ 0x36))
+              printf -v outer_pad '%s\\x%02x' "$outer_pad" $((byte ^ 0x5c))
+            done
+            inner=$({ printf '%b' "$inner_pad"; cat; } | openssl dgst -sha256 -binary | hex)
+            { printf '%b' "$outer_pad"; printf '%b' "$(sed 's/../\\x&/g' <<< "$inner")"; } |
+              openssl dgst -sha256 -r | cut -d' ' -f1
+          }
+
+          payload=$(jq -cn --argjson run "$RELEASE_RUN" --arg repo "$GITHUB_REPOSITORY" \
+            --arg path ".github/workflows/$RELEASE_WORKFLOW" \
+            '{action: "completed", workflow_run: ($run + {path: $path}), repository: {full_name: $repo, name: ($repo | split("/")[1])}}')
+          signature=$(printf '%s' "$payload" | hmac_sha256)
+          [[ $signature =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::openssl answered '$signature' rather than an HMAC-SHA256"
+            exit 1
+          }
+          curl -sS --connect-timeout 10 --max-time 60 --fail-with-body -X POST "$WEBHOOK_URL" \
+            -H 'Content-Type: application/json' \
+            -H "X-Hub-Signature-256: sha256=$signature" \
+            --data-binary "$payload"
+          echo
+          echo "Sent run $(jq -r .id <<< "$RELEASE_RUN") of $RELEASE_WORKFLOW to the deploy webhook"
