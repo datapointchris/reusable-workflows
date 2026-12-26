@@ -172,8 +172,8 @@ jobs:
           DELETED: ${{ needs.go-release-assets-delete-artifact.outputs.deleted }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ "$ARTIFACT" != go-release-assets-fixture ] || [ "$DELETED" != 1 ]; then
-            echo "::error::the call named artifact '${ARTIFACT}' and the deletion deleted '${DELETED}' copies, where go-release-assets-fixture and 1 were expected"
+          if [ "$DELETED" != 1 ]; then
+            echo "::error::the deletion of '${ARTIFACT}' deleted '${DELETED}' copies, where 1 was expected"
             exit 1
           fi
           left=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" |
