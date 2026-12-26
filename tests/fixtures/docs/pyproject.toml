@@ -1,0 +1,11 @@
+# fixtures.yml builds this site through docs-deploy.yml on every push, then
+# checks that the `site` artifact holds its index.html.
+#
+# With no build-system table, uv syncs the dependencies and installs no
+# project, so the fixture needs no package of its own.
+
+[project]
+name = "docs-fixture"
+version = "0.0.0"
+requires-python = ">=3.13"
+dependencies = ["mkdocs==1.6.1"]

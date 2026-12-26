@@ -1,0 +1,145 @@
+name: docs-deploy
+
+# Builds a caller's MkDocs site under the pinned setup-uv and uploads it as the
+# `site` artifact. Under deploy-target gh-pages, it also pushes the site to the
+# gh-pages branch.
+#
+# The docs hub reads the `site` artifact from the caller's run, which it finds
+# by the caller's workflow path. A called workflow's artifacts belong to that
+# run, so the artifact keeps the name `site` whatever the caller.
+
+on:
+  workflow_call:
+    inputs:
+      deploy-target:
+        description: >-
+          Where the site goes once it is uploaded. `artifact` stops at the
+          upload, for a caller whose site a later job or the docs hub sends on.
+          `gh-pages` also runs `mkdocs gh-deploy --force` on the default
+          branch, unless the branch already holds a newer commit's site. Its
+          calling job grants `contents: write`. Any other value fails the run
+          before it builds.
+        type: string
+        required: true
+      python:
+        description: >-
+          The Python the site builds under, set as UV_PYTHON. uv downloads it
+          where the runner has none.
+        type: string
+        default: "3.13"
+      build-command:
+        description: >-
+          The command that builds the site, run in directory with uv on PATH.
+          Nothing is synced before it, so its own `uv run` flags decide what
+          is installed, such as `--frozen`, `--only-group docs` or
+          `--with mkdocs`.
+        type: string
+        default: uv run --frozen mkdocs build --strict
+      directory:
+        description: >-
+          Where pyproject.toml, uv.lock and mkdocs.yml sit. The build command
+          and the gh-pages push run there.
+        type: string
+        default: "."
+      site-path:
+        description: Where the build command writes the site, relative to directory.
+        type: string
+        default: site/
+      runs-on:
+        description: >-
+          A Linux runner, as JSON: '"ubuntu-26.04"', or
+          '["self-hosted","<label>"]' for a pool.
+        type: string
+        default: '"ubuntu-26.04"'
+
+jobs:
+  # The job asks for no permissions of its own. GitHub checks a called job's
+  # grant at startup, so asking for contents: write would fail every artifact
+  # caller that grants read. gh-pages pushes with the caller's grant instead.
+  build:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    env:
+      UV_PYTHON: ${{ inputs.python }}
+    steps:
+      - name: Refuse a deploy target this release does not know
+        env:
+          DEPLOY_TARGET: ${{ inputs.deploy-target }}
+        run: |
+          case "$DEPLOY_TARGET" in
+            artifact | gh-pages) ;;
+            *)
+              echo "::error::deploy-target '${DEPLOY_TARGET}' is not one this release knows: artifact or gh-pages"
+              exit 1
+              ;;
+          esac
+
+      - uses: actions/checkout@v7
+
+      # A regeneration rewrites setup-uv's version to the declared uv, as it
+      # does in validate.yml.
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.12.24"
+
+      - name: Build the site
+        working-directory: ${{ inputs.directory }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: eval "$BUILD_COMMAND"
+
+      # The docs hub pulls the artifact as soon as the run completes, so a day
+      # covers it. A private caller's artifacts count against the account's
+      # Actions storage. A re-run of the job uploads `site` into the same run
+      # again, so it overwrites the earlier attempt's.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site
+          path: ${{ inputs.directory }}/${{ inputs.site-path }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+      # A pull request's run, or a dispatch from another branch, builds and
+      # uploads the site and leaves the public copy alone.
+      #
+      # The push force-pushes the branch, so a re-run of an older run would put
+      # older docs back. gh-deploy names the commit it published in the
+      # branch's last commit message. The step skips where that commit
+      # descends from its own. It takes no tip check, because the caller's
+      # paths filter starts no run for a later push that skips the docs. A
+      # push skipped because the branch moved would then never go out.
+      - name: Push the site to the gh-pages branch
+        if: inputs.deploy-target == 'gh-pages' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        working-directory: ${{ inputs.directory }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          published=""
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
+            git fetch --quiet --depth 1 origin gh-pages
+            published=$(git log -1 --format=%s FETCH_HEAD |
+              sed -n 's/^Deployed \([0-9a-f]\{7,40\}\) with MkDocs version: .*/\1/p')
+          else
+            status=$?
+            if [ "$status" != 2 ]; then
+              echo "::error::git ls-remote could not read origin's branches"
+              exit "$status"
+            fi
+          fi
+          if [ -n "$published" ]; then
+            answer=$(mktemp)
+            code=$(curl -sS --retry 5 --retry-delay 20 -o "$answer" -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${published}")
+            if [ "$code" != 200 ]; then
+              echo "::error::comparing ${GITHUB_SHA} with the published ${published} answered HTTP ${code}"
+              exit 1
+            fi
+            if [ "$(jq -r .status "$answer")" = ahead ]; then
+              echo "::notice::gh-pages holds ${published}, which is newer than ${GITHUB_SHA}, so this run leaves it"
+              exit 0
+            fi
+          fi
+          uv run --frozen mkdocs gh-deploy --force \
+            --message "Deployed ${GITHUB_SHA} with MkDocs version: {version}"

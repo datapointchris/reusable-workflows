@@ -1,7 +1,7 @@
 # reusable-workflows
 
-The release, validation and image jobs every repository needs, written once and
-called with `uses:`. These workflows ship:
+The release, validation, image and docs jobs every repository needs, written
+once and called with `uses:`. These workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -13,6 +13,9 @@ called with `uses:`. These workflows ship:
   only a tag calls it too. On request it builds Go binaries and primes the Go
   module proxy. Called in stages, it builds them beside the caller's gate and
   publishes only once the gate passes.
+- `docs-deploy.yml` builds a MkDocs site under a pinned uv and uploads it as
+  the `site` artifact. On request it also pushes the site to the `gh-pages`
+  branch.
 - `validate-stacks.yml` runs a repository's CI from the stacks, components and
   hooks its `validate.yml` passes in: one job per stack, the pre-commit hooks,
   and a scan for findings the change adds. forge renders it from the same
@@ -107,6 +110,9 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a Go release pass after a GitHub 5xx in its log | the `semrel` step's four attempts | the tags on `origin` before each retry |
 | Why did a Python release pass after a GitHub 5xx in its log | the `release` step's three retries | the tag the failed attempt made in the checkout |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
+| How does a docs site reach the docs hub | `docs-deploy.yml`, `deploy-target: artifact` | the `site` artifact in the caller's run |
+| How does a docs site reach GitHub Pages | `deploy-target: gh-pages` | `mkdocs.yml` in `directory`, on the default branch |
+| Why did a docs run push nothing to GitHub Pages | the gh-pages step's notice | the commit `gh-pages` last published |
 | Which checks does this repository's CI run | `validate-stacks.yml` | `stacks`, `components` and `hooks` from the caller's `validate.yml` |
 | Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the caller's passed runs on that tree, found by `caller-workflow-file` |
 | How does an image build on a runner that refuses a privileged container | `image-build.yml` on the `docker` driver | the runner's own Docker daemon |
@@ -125,6 +131,9 @@ The called jobs run on the caller's runners, against the caller's checkout.
   or tag. Grant that scope and nothing else. A job asking for a scope the
   caller does not grant fails before it starts. `python-publish.yml` only reads
   the repository, so its calling job grants nothing beyond `contents: read`.
+  `docs-deploy.yml` asks for no scope itself. Under `deploy-target: gh-pages`
+  it pushes a branch, so that calling job grants `contents: write`. Under
+  `artifact` it only reads.
   `validate-stacks.yml`'s calling job grants `contents: read` and
   `actions: write`. Its cancel jobs cancel the run once a job fails, and
   `already-passed` reads earlier runs.
@@ -712,6 +721,66 @@ One job of a run prints it, and the step is skipped in every other job:
 A re-run of a commit that is already released names that release again. A run
 under `noop` or `dry` prints nothing, and neither does a failed job.
 
+## `docs-deploy.yml` — a MkDocs site built under a pinned uv, uploaded as `site`, and pushed to gh-pages on request
+
+```yaml
+# .github/workflows/deploy-docs.yml
+name: Deploy Docs
+
+on:
+  push:
+    branches: [main]
+    paths:                                     # every file the build reads
+      - docs/**
+      - mkdocs.yml
+      - pyproject.toml
+      - uv.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-docs                           # two gh-pages pushes would race to force-push the branch
+  cancel-in-progress: false
+
+jobs:
+  docs:
+    uses: datapointchris/reusable-workflows/.github/workflows/docs-deploy.yml@v1
+    permissions:
+      contents: write                          # gh-pages pushes; artifact needs only read
+    with:
+      deploy-target: gh-pages                  # or artifact, which stops at the upload
+      python: "3.14"                           # set as UV_PYTHON; 3.13 by default
+      build-command: uv run --frozen --only-group docs mkdocs build --strict
+      runs-on: '["self-hosted","<label>"]'     # a pool, as JSON
+```
+
+The job checks out the caller, installs uv through setup-uv, and runs the build
+command in `directory`. It uploads `site-path` as the artifact `site`, kept for
+one day. The docs hub pulls it as soon as the run completes.
+
+- **`artifact` stops at the upload.** The docs hub pulls `site` from the
+  caller's run, which it finds by the caller's workflow path. So the artifact
+  name is fixed, and the caller's file keeps its path.
+- **`gh-pages` then runs `uv run --frozen mkdocs gh-deploy --force`, on the
+  default branch only.** A pull request's run, or a dispatch from another
+  branch, builds and uploads the site and leaves the public copy alone.
+- **A run never puts older docs back on `gh-pages`.** gh-deploy names the
+  commit it published in the branch's commit message. Where that commit
+  descends from the run's own, the step prints a notice and pushes nothing. So
+  re-running a failed job is safe after a newer run published. The caller's
+  concurrency group keeps two pushes from running at once.
+- **Any other `deploy-target` fails the run before checkout.** The input is a
+  string so that a later release can add a target without retyping it.
+- **Nothing is synced before the build command.** Its own `uv run` flags decide
+  what is installed. The default `--frozen` installs `uv.lock`'s default
+  groups. `--only-group docs` installs that group alone, and `--with mkdocs`
+  adds a tool outside the lock. The gh-pages push builds again under
+  `uv run --frozen`, so it needs mkdocs among the default groups.
+- **uv downloads the Python that `python` names where the runner has none.**
+  So a self-hosted runner needs no Python.
+
 ## Callers pin `@v1`, and a change reaches them only through a release
 
 ```bash
@@ -734,6 +803,8 @@ a job. Every one of its jobs runs on `main` as on a branch.
 `delete-run-artifact.yml` deletes what the staged build kept, once its last
 reader passes, then runs again with nothing left. A job after both reads the
 run's whole artifact listing, and fails where a copy is still there.
+`docs-deploy.yml` builds the site under `tests/fixtures/docs`, and a job after it
+checks that the `site` artifact holds the page's `index.html`.
 
 `image-build.yml` builds an image twice on each buildx driver, on GitHub-hosted
 runners. The first call pushes it and its cache to ghcr.io. The second, on a
