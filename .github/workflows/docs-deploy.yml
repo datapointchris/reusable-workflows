@@ -1,7 +1,7 @@
 name: docs-deploy
 
-# Builds a caller's MkDocs site under a pinned uv and uploads it as the `site`
-# artifact. Under deploy-target gh-pages, it also pushes the site to the
+# Builds a caller's MkDocs site under the pinned setup-uv and uploads it as the
+# `site` artifact. Under deploy-target gh-pages, it also pushes the site to the
 # gh-pages branch.
 #
 # The docs hub reads the `site` artifact from the caller's run, which it finds
@@ -16,8 +16,9 @@ on:
           Where the site goes once it is uploaded. `artifact` stops at the
           upload, for a caller whose site a later job or the docs hub sends on.
           `gh-pages` also runs `mkdocs gh-deploy --force` on the default
-          branch, so its calling job grants `contents: write`. Any other value
-          fails the run before it builds.
+          branch, unless the branch already holds a newer commit's site. Its
+          calling job grants `contents: write`. Any other value fails the run
+          before it builds.
         type: string
         required: true
       python:
@@ -28,14 +29,16 @@ on:
         default: "3.13"
       build-command:
         description: >-
-          The command that builds the site, run in directory once uv has
-          synced the locked environment. uv is on PATH.
+          The command that builds the site, run in directory with uv on PATH.
+          Nothing is synced before it, so its own `uv run` flags decide what
+          is installed, such as `--frozen`, `--only-group docs` or
+          `--with mkdocs`.
         type: string
-        default: uv run mkdocs build --strict
+        default: uv run --frozen mkdocs build --strict
       directory:
         description: >-
-          Where pyproject.toml, uv.lock and mkdocs.yml sit. The sync, the build
-          command and the gh-pages push run there.
+          Where pyproject.toml, uv.lock and mkdocs.yml sit. The build command
+          and the gh-pages push run there.
         type: string
         default: "."
       site-path:
@@ -72,35 +75,12 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      # The same uv, downloaded the same way, as python-semantic-release.yml.
-      # The build command names uv, so its directory goes on PATH.
-      - name: Download uv
-        env:
-          VERSION: 0.12.18
-          SHA256_X86_64: 89eadd7c76fc063887959510d5ba0ab1264dfd5f1143b925ddb73021a40acf16
-          SHA256_AARCH64: afb6291f3f0a6b4521fc67b947822506c41dde5b60d2189dd8f3695b2ac8c9e7
-        run: |
-          arch=$(uname -m)
-          case "$arch" in
-            x86_64) sha256=$SHA256_X86_64 ;;
-            aarch64) sha256=$SHA256_AARCH64 ;;
-            *)
-              echo "::error::no uv build is pinned for ${arch}"
-              exit 1
-              ;;
-          esac
-          name="uv-${arch}-unknown-linux-gnu"
-          archive="${RUNNER_TEMP}/${name}.tar.gz"
-          curl -fsSL --retry 5 --retry-delay 20 -o "$archive" \
-            "https://github.com/astral-sh/uv/releases/download/${VERSION}/${name}.tar.gz"
-          echo "${sha256}  ${archive}" | sha256sum -c -
-          tar -xzf "$archive" -C "$RUNNER_TEMP"
-          echo "${RUNNER_TEMP}/${name}" >> "$GITHUB_PATH"
-
-      # --frozen installs the tree uv.lock holds and resolves nothing new.
-      - name: Sync the locked environment
-        working-directory: ${{ inputs.directory }}
-        run: uv sync --frozen
+      # A regeneration rewrites setup-uv's version to the declared uv, as it
+      # does in validate.yml.
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.12.24"
 
       - name: Build the site
         working-directory: ${{ inputs.directory }}
@@ -108,20 +88,58 @@ jobs:
           BUILD_COMMAND: ${{ inputs.build-command }}
         run: eval "$BUILD_COMMAND"
 
+      # The docs hub pulls the artifact as soon as the run completes, so a day
+      # covers it. A private caller's artifacts count against the account's
+      # Actions storage. A re-run of the job uploads `site` into the same run
+      # again, so it overwrites the earlier attempt's.
       - uses: actions/upload-artifact@v7
         with:
           name: site
           path: ${{ inputs.directory }}/${{ inputs.site-path }}
           if-no-files-found: error
-          retention-days: 7
+          overwrite: true
+          retention-days: 1
 
       # A pull request's run, or a dispatch from another branch, builds and
-      # uploads the site and leaves the public copy alone. The caller's
-      # concurrency group orders two pushes, because each force-pushes the
-      # branch. A tip check would skip the push wherever the branch moved, and
-      # the caller's paths filter starts no run for a later push that skips the
-      # docs, so the site would never go out.
+      # uploads the site and leaves the public copy alone.
+      #
+      # The push force-pushes the branch, so a re-run of an older run would put
+      # older docs back. gh-deploy names the commit it published in the
+      # branch's last commit message. The step skips where that commit
+      # descends from its own. It takes no tip check, because the caller's
+      # paths filter starts no run for a later push that skips the docs. A
+      # push skipped because the branch moved would then never go out.
       - name: Push the site to the gh-pages branch
         if: inputs.deploy-target == 'gh-pages' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         working-directory: ${{ inputs.directory }}
-        run: uv run mkdocs gh-deploy --force
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          published=""
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
+            git fetch --quiet --depth 1 origin gh-pages
+            published=$(git log -1 --format=%s FETCH_HEAD |
+              sed -n 's/^Deployed \([0-9a-f]\{7,40\}\) with MkDocs version: .*/\1/p')
+          else
+            status=$?
+            if [ "$status" != 2 ]; then
+              echo "::error::git ls-remote could not read origin's branches"
+              exit "$status"
+            fi
+          fi
+          if [ -n "$published" ]; then
+            answer=$(mktemp)
+            code=$(curl -sS --retry 5 --retry-delay 20 -o "$answer" -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...${published}")
+            if [ "$code" != 200 ]; then
+              echo "::error::comparing ${GITHUB_SHA} with the published ${published} answered HTTP ${code}"
+              exit 1
+            fi
+            if [ "$(jq -r .status "$answer")" = ahead ]; then
+              echo "::notice::gh-pages holds ${published}, which is newer than ${GITHUB_SHA}, so this run leaves it"
+              exit 0
+            fi
+          fi
+          uv run --frozen mkdocs gh-deploy --force \
+            --message "Deployed ${GITHUB_SHA} with MkDocs version: {version}"

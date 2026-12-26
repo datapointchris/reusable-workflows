@@ -68,10 +68,12 @@ Under `stage: publish`, the upload reads the `released` step's version, and
 `released` skips where `tip` sets `superseded`. `stage: version` and
 `stage: build` write nothing to the remote, so neither runs `tip`.
 
-`docs-deploy.yml`'s gh-pages push is the one push without it. Its caller's
+`docs-deploy.yml`'s gh-pages push takes a narrower check instead. Its caller's
 `paths` filter starts no run for a later push that skips the docs. A push
-skipped because the branch moved would then never go out. The caller's
-concurrency group orders two pushes instead.
+skipped because the branch moved would then never go out. So the step reads
+the commit that `gh-pages` last published, from gh-deploy's commit message. It
+skips only where GitHub's compare says that commit descends from its own. A
+re-run of an older run therefore leaves newer docs in place.
 
 A re-run finishing its own tag is not superseded. The step works that out from
 where the tags sit, never from `GITHUB_RUN_ATTEMPT`. A re-run after a failed
@@ -120,8 +122,12 @@ where its tool is pinned:
   two steps move together. The `files` step lists the upload types of that
   goreleaser release, so a goreleaser bump checks them again.
 - uv by the `VERSION` of the "Download uv" step, which checks each Linux
-  build against its sha256. Both Python workflows and `docs-deploy.yml` carry
-  the same download step, and the three move together.
+  build against its sha256. Both Python workflows carry the same download
+  step, and the two move together.
+- uv in `docs-deploy.yml` by the `version:` on its setup-uv step. A
+  regeneration rewrites that input to the declared uv, as it does in
+  `validate.yml`, so the docs build follows the declaration with no commit
+  by hand.
 - python-semantic-release by `--from python-semantic-release==<version>` on
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.

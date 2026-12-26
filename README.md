@@ -102,6 +102,7 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
 | How does a docs site reach the docs hub | `docs-deploy.yml`, `deploy-target: artifact` | the `site` artifact in the caller's run |
 | How does a docs site reach GitHub Pages | `deploy-target: gh-pages` | `mkdocs.yml` in `directory`, on the default branch |
+| Why did a docs run push nothing to GitHub Pages | the gh-pages step's notice | the commit `gh-pages` last published |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
 
@@ -484,25 +485,30 @@ jobs:
       runs-on: '["self-hosted","<label>"]'     # a pool, as JSON
 ```
 
-The job checks out the caller, runs `uv sync --frozen` in `directory`, then
-the build command. It uploads `site-path` as the artifact `site`, kept for
-seven days.
+The job checks out the caller, installs uv through setup-uv, and runs the build
+command in `directory`. It uploads `site-path` as the artifact `site`, kept for
+one day. The docs hub pulls it as soon as the run completes.
 
 - **`artifact` stops at the upload.** The docs hub pulls `site` from the
   caller's run, which it finds by the caller's workflow path. So the artifact
   name is fixed, and the caller's file keeps its path.
-- **`gh-pages` then runs `uv run mkdocs gh-deploy --force`, on the default
-  branch only.** A pull request's run, or a dispatch from another branch,
-  builds and uploads the site and leaves the public copy alone. Each push
-  force-pushes the branch, so the caller's concurrency group orders them.
+- **`gh-pages` then runs `uv run --frozen mkdocs gh-deploy --force`, on the
+  default branch only.** A pull request's run, or a dispatch from another
+  branch, builds and uploads the site and leaves the public copy alone.
+- **A run never puts older docs back on `gh-pages`.** gh-deploy names the
+  commit it published in the branch's commit message. Where that commit
+  descends from the run's own, the step prints a notice and pushes nothing. So
+  re-running a failed job is safe after a newer run published. The caller's
+  concurrency group keeps two pushes from running at once.
 - **Any other `deploy-target` fails the run before checkout.** The input is a
   string so that a later release can add a target without retyping it.
-- **`uv sync --frozen` installs `uv.lock`'s default groups.** A build needing
-  another group, or a tool outside the lock, names it in its command, as
-  `uv run --frozen --only-group docs …` or `uv run --with mkdocs …`.
+- **Nothing is synced before the build command.** Its own `uv run` flags decide
+  what is installed. The default `--frozen` installs `uv.lock`'s default
+  groups. `--only-group docs` installs that group alone, and `--with mkdocs`
+  adds a tool outside the lock. The gh-pages push builds again under
+  `uv run --frozen`, so it needs mkdocs among the default groups.
 - **uv downloads the Python that `python` names where the runner has none.**
-  So a self-hosted runner needs no Python. uv itself is pinned for Linux on
-  x86_64 and aarch64, as in the Python release workflows.
+  So a self-hosted runner needs no Python.
 
 ## Callers pin `@v1`, and a change reaches them only through a release
 
