@@ -7,25 +7,28 @@ README says what each one does and what a caller writes.
 ## Layout
 
 - `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
-  `go-semantic-release.yml` and `webapp-deploy.yml` are the product. Each
-  carries its inputs and outputs under `on.workflow_call`.
+  `go-semantic-release.yml`, `image-build.yml` and `webapp-deploy.yml` are the
+  product. Each carries its inputs and outputs under `on.workflow_call`.
 - `.github/workflows/fixtures.yml` runs both release workflows against
   `tests/fixtures/`, and the Go one's `stage: build`. On a branch it also runs
   both `finish` steps and the staged `upload` step against GitHub itself,
   through `tests/finish-release-against-github.sh`, on scratch tags it deletes.
+  It builds `tests/fixtures/image` through `image-build.yml` twice on each
+  buildx driver, pushing to a fixture package on ghcr.io, which it prunes.
   It pushes `tests/fixtures/webapp`'s deploy directory to ghcr.io through
   `webapp-deploy.yml`, and prunes the packages that leaves.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
   step id. They run against scratch repositories, a bare repository standing
-  in for `origin`, `tests/github-api-stub.py`, and a local pypiserver at the
-  version the private index runs.
+  in for `origin`, `tests/github-api-stub.py`, `tests/openbao-stub.py`, and a
+  local pypiserver at the version the private index runs.
 - `.github/workflows/release.yml` releases this repository. It calls
   `fixtures.yml`, then cuts a version through `go-semantic-release.yml` and
   moves the major tag.
 - `.github/workflows/validate.yml`, `.pre-commit-config.yaml`,
   `release/with-openbao-login` and the lint configs are generated from shared
   templates. A hand edit is overwritten on the next regeneration.
-  `webapp-deploy.yml` runs `release/with-openbao-login` to read OpenBao.
+  `image-build.yml` and `webapp-deploy.yml` run `release/with-openbao-login`
+  to read OpenBao.
 
 ## What breaks callers
 
@@ -39,13 +42,16 @@ on their next run.
   nothing.
 - **A job's `permissions` can only narrow what the caller grants.** Asking for
   a scope the callers do not grant fails every caller's run before a job
-  starts. The README tells callers to grant `contents: write` and nothing else.
+  starts. The README tells a release's callers to grant `contents: write` and
+  nothing else. `image-build.yml` asks for no scope, so its job holds what the
+  call grants, and a scope added to it would fail every call that lacks it.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
-- **`webapp-deploy.yml` fetches `release/with-openbao-login` by its path.** It
-  reads raw.githubusercontent.com at the commit the workflow runs from, which a
-  public repository serves without a token. A commit that moves the script and
-  leaves that path behind breaks every deploy that reads OpenBao.
+- **`image-build.yml` and `webapp-deploy.yml` fetch `release/with-openbao-login`
+  by its path.** Each reads raw.githubusercontent.com at the commit the
+  workflow runs from, which a public repository serves without a token. A
+  commit that moves the script and leaves that path behind breaks every image
+  build and deploy that reads OpenBao.
 - **Renaming `webapp-deploy.yml`'s deploy job breaks every receiver that reads
   its name.** A deploy receiver gates on `Push the deploy directory`, so the
   name is as much an interface as an input. It releases as a major.
@@ -76,8 +82,10 @@ A new step that pushes, tags or creates a release takes the same condition.
 Under `stage: publish`, the upload reads the `released` step's version, and
 `released` skips where `tip` sets `superseded`. `stage: version` and
 `stage: build` write nothing to the remote, so neither runs `tip`.
-`webapp-deploy.yml` writes no git ref either. Its deploy directory is versioned
-by the commit, and a push refuses other bytes under a published version.
+`image-build.yml` pushes an image and writes no tag or release, so it runs no
+`tip` either. `webapp-deploy.yml` writes no git ref. Its deploy directory is
+versioned by the commit, and a push refuses other bytes under a published
+version.
 
 A re-run finishing its own tag is not superseded. The step works that out from
 where the tags sit, never from `GITHUB_RUN_ATTEMPT`. A re-run after a failed
@@ -132,6 +140,9 @@ where its tool is pinned:
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.
 - twine by `--from twine==<version>` in `python-publish.yml`'s check step.
+- BuildKit, for the `docker-container` driver, by the `image=` reference in
+  `image-build.yml`'s setup-buildx-action `driver-opts`, by version and
+  digest. The `docker` driver runs the BuildKit inside the runner's daemon.
 - ORAS by the `ORAS_VERSION` of `webapp-deploy.yml`'s `oras` step, which checks
   the linux amd64 build against the `ORAS_SHA256` beside it. `fixtures.yml`
   pushes and pulls through it on every branch push.
@@ -163,6 +174,13 @@ The workflows run only on GitHub. `fixtures.yml` runs on every push to a branch
 other than `main`, and `release.yml` runs it again on `main` before cutting a
 version. A pull request also runs `validate.yml`, whose jactionlint checks each
 local `uses:` call against the called workflow's inputs.
+
+`image-build.yml`'s fixtures run on GitHub-hosted runners alone, because a
+public repository never reaches a self-hosted one. So nothing here runs the
+`docker` driver inside a user-namespaced runner pod, and a private caller's
+first run is where that shows. Each `RUN` in `tests/fixtures/image/Dockerfile`
+needs a secret that the rebuild call withholds, so the build itself fails
+where a step missed the cache.
 
 Their tools run locally against the fixtures:
 

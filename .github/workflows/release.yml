@@ -21,8 +21,8 @@ jobs:
       actions: write
       contents: read
 
-  # packages: write is for the webapp-deploy fixtures, which push to and prune
-  # their packages on ghcr.io.
+  # packages: write is for the image-build and webapp-deploy fixtures, which
+  # push to and prune their packages on ghcr.io.
   fixtures:
     needs: validate
     uses: ./.github/workflows/fixtures.yml
