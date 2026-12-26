@@ -480,7 +480,7 @@ jobs:
     with:
       deploy-target: gh-pages                  # or artifact, which stops at the upload
       python: "3.14"                           # set as UV_PYTHON; 3.13 by default
-      build-command: uv run --only-group docs mkdocs build --strict
+      build-command: uv run --frozen --only-group docs mkdocs build --strict
       runs-on: '["self-hosted","<label>"]'     # a pool, as JSON
 ```
 
@@ -499,7 +499,7 @@ seven days.
   string so that a later release can add a target without retyping it.
 - **`uv sync --frozen` installs `uv.lock`'s default groups.** A build needing
   another group, or a tool outside the lock, names it in its command, as
-  `uv run --only-group docs …` or `uv run --with mkdocs …`.
+  `uv run --frozen --only-group docs …` or `uv run --with mkdocs …`.
 - **uv downloads the Python that `python` names where the runner has none.**
   So a self-hosted runner needs no Python. uv itself is pinned for Linux on
   x86_64 and aarch64, as in the Python release workflows.
