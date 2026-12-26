@@ -6,11 +6,12 @@ README says what each one does and what a caller writes.
 
 ## Layout
 
-- `.github/workflows/python-semantic-release.yml`, `python-publish.yml` and
-  `go-semantic-release.yml` are the product. Each carries its inputs and
-  outputs under `on.workflow_call`.
+- `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
+  `go-semantic-release.yml` and `docs-deploy.yml` are the product. Each
+  carries its inputs and outputs under `on.workflow_call`.
 - `.github/workflows/fixtures.yml` runs both release workflows against
-  `tests/fixtures/`, and the Go one's `stage: build`. On a branch it also runs
+  `tests/fixtures/`, and the Go one's `stage: build`. It builds
+  `tests/fixtures/docs` through `docs-deploy.yml`. On a branch it also runs
   both `finish` steps and the staged `upload` step against GitHub itself,
   through `tests/finish-release-against-github.sh`, on scratch tags it deletes.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
@@ -67,6 +68,13 @@ Under `stage: publish`, the upload reads the `released` step's version, and
 `released` skips where `tip` sets `superseded`. `stage: version` and
 `stage: build` write nothing to the remote, so neither runs `tip`.
 
+`docs-deploy.yml`'s gh-pages push takes a narrower check instead. Its caller's
+`paths` filter starts no run for a later push that skips the docs. A push
+skipped because the branch moved would then never go out. So the step reads
+the commit that `gh-pages` last published, from gh-deploy's commit message. It
+skips only where GitHub's compare says that commit descends from its own. A
+re-run of an older run therefore leaves newer docs in place.
+
 A re-run finishing its own tag is not superseded. The step works that out from
 where the tags sit, never from `GITHUB_RUN_ATTEMPT`. A re-run after a failed
 gate is attempt 2 with no tag of its own.
@@ -116,14 +124,18 @@ where its tool is pinned:
 - uv by the `VERSION` of the "Download uv" step, which checks each Linux
   build against its sha256. Both Python workflows carry the same download
   step, and the two move together.
+- uv in `docs-deploy.yml` by the `version:` on its setup-uv step. A
+  regeneration rewrites that input to the declared uv, as it does in
+  `validate.yml`, so the docs build follows the declaration with no commit
+  by hand.
 - python-semantic-release by `--from python-semantic-release==<version>` on
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.
 - twine by `--from twine==<version>` in `python-publish.yml`'s check step.
 
-A pin moves only in a commit here. `fixtures.yml` runs both release workflows at
-their pins before any caller sees them. It does not run `python-publish.yml`.
-`partial-publish.bats` runs that workflow's build and upload steps with the uv
+A pin moves only in a commit here. `fixtures.yml` runs both release workflows
+and `docs-deploy.yml` at their pins before any caller sees them. It does not
+run `python-publish.yml`. `partial-publish.bats` runs that workflow's build and upload steps with the uv
 on PATH, not the pinned one. No test runs its `twine check` step. So try a new
 twine by hand, on the files `uv build` writes for a real project:
 `uv tool run --from twine==<version> twine check dist/*`. Try a new uv there
