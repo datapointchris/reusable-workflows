@@ -1,0 +1,93 @@
+name: delete-run-artifact
+
+# A file of its own, because GitHub checks every job of a called workflow
+# against the caller's grant at startup, a job its inputs skip included. This
+# job needs actions: write, and the release workflows' callers grant
+# contents: write alone. So a caller grants actions: write only on the call
+# that deletes.
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: >-
+          The name of the artifact to delete from the caller's run, such as
+          go-semantic-release.yml's `artifact` output under `stage: build`.
+          Every copy under that name goes, from every attempt of the run.
+        type: string
+        required: true
+      runs-on:
+        description: >-
+          A Linux x64 runner, as JSON: '"ubuntu-26.04"', or
+          '["self-hosted","<label>"]' for a pool.
+        type: string
+        default: '"ubuntu-26.04"'
+    outputs:
+      deleted:
+        description: >-
+          How many copies this call deleted. 0 where the run held none, as on
+          a re-run after an earlier attempt deleted them.
+        value: ${{ jobs.delete.outputs.deleted }}
+
+jobs:
+  delete:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    # Each call retries five times, so a GitHub outage fails the job here
+    # rather than at Actions' six-hour default.
+    timeout-minutes: 15
+    permissions:
+      actions: write
+    outputs:
+      deleted: ${{ steps.delete.outputs.deleted }}
+    steps:
+      # An artifact belongs to the run rather than the attempt, so the listing
+      # holds every attempt's copy. A copy already gone when its DELETE lands
+      # answers 404, which leaves nothing to do. A run holding no copy passes,
+      # so re-running the job finishes a deletion that stopped partway.
+      - name: Delete every copy of the artifact this run holds
+        id: delete
+        env:
+          ARTIFACT: ${{ inputs.artifact }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "$ARTIFACT" ]; then
+            echo "::error::the artifact input is empty, so this call has no name to delete"
+            exit 1
+          fi
+          api="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions"
+          name=$(jq -rn --arg name "$ARTIFACT" '$name | @uri')
+          listing=$(mktemp)
+          copies=$(mktemp)
+          page=1
+          while :; do
+            curl -fsS --retry 5 --retry-delay 20 -o "$listing" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "${api}/runs/${GITHUB_RUN_ID}/artifacts?name=${name}&per_page=100&page=${page}"
+            jq -r --arg name "$ARTIFACT" \
+              '.artifacts[] | select(.name == $name) | [.id, .size_in_bytes, .created_at] | @tsv' \
+              "$listing" >>"$copies"
+            [ "$(jq '.artifacts | length' "$listing")" -eq 100 ] || break
+            page=$((page + 1))
+          done
+          deleted=0
+          while IFS=$'\t' read -r id size created; do
+            status=$(curl -sS --retry 5 --retry-delay 20 -o /dev/null -w '%{http_code}' -X DELETE \
+              -H "Authorization: Bearer ${GH_TOKEN}" "${api}/artifacts/${id}")
+            case $status in
+              204)
+                deleted=$((deleted + 1))
+                echo "deleted ${ARTIFACT} ${id}: ${size} bytes, uploaded ${created}"
+                ;;
+              404)
+                echo "${ARTIFACT} ${id} was gone before this call deleted it"
+                ;;
+              *)
+                echo "::error::deleting ${ARTIFACT} ${id} answered HTTP ${status}"
+                exit 1
+                ;;
+            esac
+          done <"$copies"
+          if [ ! -s "$copies" ]; then
+            echo "::notice::this run holds no copy of ${ARTIFACT}, so there was nothing to delete"
+          fi
+          echo "deleted=${deleted}" >>"$GITHUB_OUTPUT"

@@ -7,7 +7,8 @@ README says what each one does and what a caller writes.
 ## Layout
 
 - `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
-  `go-semantic-release.yml`, `image-build.yml` and `webapp-deploy.yml` are the
+  `go-semantic-release.yml`, `image-build.yml`, `delete-run-artifact.yml`,
+  `docs-deploy.yml`, `cross-platform.yml` and `webapp-deploy.yml` are the
   product. Each carries its inputs and outputs under `on.workflow_call`.
 - `.github/workflows/validate-stacks.yml` is the product too, and forge renders
   it whole. `forge repos plan shared-validate` exits 1 where the committed file
@@ -21,12 +22,19 @@ README says what each one does and what a caller writes.
   fixtures.yml`, so this repository's own `validate.yml` runs never vouch for
   those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
   on each buildx driver, pushing to a fixture package on ghcr.io, which it
-  prunes. It pushes `tests/fixtures/webapp`'s deploy directory to ghcr.io
-  through `webapp-deploy.yml`, and prunes the packages that leaves. On a branch
-  it also runs both `finish` steps and the staged `upload` step against GitHub
-  itself, through `tests/finish-release-against-github.sh`, on scratch tags it
-  deletes. That job waits for `validate-stacks`, whose cancel jobs would stop
-  it mid-write.
+  prunes. A third call checks `ref` and `context-artifact`. It builds
+  `tests/fixtures/docs` through `docs-deploy.yml`. It runs each stack of
+  `cross-platform.yml` against its project under
+  `tests/fixtures/cross-platform/`. It pushes `tests/fixtures/webapp`'s deploy
+  directory to ghcr.io through `webapp-deploy.yml`, and prunes the packages
+  that leaves. On a branch it also runs both `finish` steps and the staged
+  `upload` step against GitHub itself, through
+  `tests/finish-release-against-github.sh`, on scratch tags it deletes. That
+  job waits for `validate-stacks`, whose cancel jobs would stop it mid-write.
+  Once that job passes, or on main where it skips, `delete-run-artifact.yml`
+  deletes `staged-build`'s artifact and runs again with nothing left.
+  `delete-run-artifact-left-no-copy` then fails where the run's unfiltered
+  listing still holds a copy.
 - forge's tests cover `validate-stacks.yml`'s `already-passed` step against
   recorded API payloads, so this repository holds no bats suite for it.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
@@ -58,7 +66,14 @@ on their next run.
   `contents: write` and nothing else, and `validate-stacks.yml`'s callers to
   grant `contents: read` and `actions: write`. `image-build.yml` asks for no
   scope, so its job holds what the call grants, and a scope added to it would
-  fail every call that lacks it.
+  fail every call that lacks it. `delete-run-artifact.yml`'s callers grant
+  `actions: write`.
+- **A job that needs a scope the release workflows' callers lack goes in a
+  workflow of its own.** GitHub checks every job of a called workflow at
+  startup, a job its inputs skip included. So one such job inside
+  `go-semantic-release.yml` fails every caller, though only one stage uses it.
+  `delete-run-artifact.yml` is that shape: the one call that deletes grants
+  `actions: write`.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
 - **`image-build.yml` and `webapp-deploy.yml` fetch `release/with-openbao-login`
@@ -100,6 +115,13 @@ Under `stage: publish`, the upload reads the `released` step's version, and
 `tip` either. `webapp-deploy.yml` writes no git ref. Its deploy directory is
 versioned by the commit, and a push refuses other bytes under a published
 version.
+
+`docs-deploy.yml`'s gh-pages push takes a narrower check instead. Its caller's
+`paths` filter starts no run for a later push that skips the docs. A push
+skipped because the branch moved would then never go out. So the step reads
+the commit that `gh-pages` last published, from gh-deploy's commit message. It
+skips only where GitHub's compare says that commit descends from its own. A
+re-run of an older run therefore leaves newer docs in place.
 
 A re-run finishing its own tag is not superseded. The step works that out from
 where the tags sit, never from `GITHUB_RUN_ATTEMPT`. A re-run after a failed
@@ -149,11 +171,23 @@ where its tool is pinned:
   goreleaser release, so a goreleaser bump checks them again.
 - uv by the `VERSION` of the "Download uv" step, which checks each Linux
   build against its sha256. Both Python workflows carry the same download
-  step, and the two move together.
+  step, and the two move together. `cross-platform.yml` runs on macOS and
+  Windows too, which that step does not download for. So it installs uv
+  through setup-uv's `version`, which a regeneration rewrites from the
+  toolchain declaration.
+- uv in `docs-deploy.yml` by the `version:` on its setup-uv step. A
+  regeneration rewrites that input to the declared uv, as it does in
+  `validate.yml`, so the docs build follows the declaration with no commit
+  by hand.
 - python-semantic-release by `--from python-semantic-release==<version>` on
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.
-- twine by `--from twine==<version>` in `python-publish.yml`'s check step.
+- twine by `--from twine==<version>` in `python-publish.yml`'s check step, and
+  again in `cross-platform.yml`'s `python-build` job. The two move together.
+- bats, bats-support and bats-assert by the `<name>_version` and
+  `<name>_commit` lines of `cross-platform.yml`'s "Install bats and its
+  helpers" step. A regeneration rewrites them from the toolchain declaration,
+  as it rewrites the same lines in the generated `validate.yml`.
 - BuildKit, for the `docker-container` driver, by the `image=` reference in
   `image-build.yml`'s setup-buildx-action `driver-opts`, by version and
   digest. The `docker` driver runs the BuildKit inside the runner's daemon.
@@ -161,9 +195,9 @@ where its tool is pinned:
   the linux amd64 build against the `ORAS_SHA256` beside it. `fixtures.yml`
   pushes and pulls through it on every branch push.
 
-A pin moves only in a commit here. `fixtures.yml` runs both release workflows at
-their pins before any caller sees them. It does not run `python-publish.yml`.
-`partial-publish.bats` runs that workflow's build and upload steps with the uv
+A pin moves only in a commit here. `fixtures.yml` runs both release workflows
+and `docs-deploy.yml` at their pins before any caller sees them. It does not
+run `python-publish.yml`. `partial-publish.bats` runs that workflow's build and upload steps with the uv
 on PATH, not the pinned one. No test runs its `twine check` step. So try a new
 twine by hand, on the files `uv build` writes for a real project:
 `uv tool run --from twine==<version> twine check dist/*`. Try a new uv there
@@ -205,6 +239,11 @@ Their tools run locally against the fixtures:
   empty.
 - `goreleaser release --snapshot --clean` in `tests/fixtures/go`, with
   the goreleaser `go-semantic-release.yml` pins. The snapshot uploads nothing.
+- Each `run:` of `cross-platform.yml`, from its stack's directory under
+  `tests/fixtures/cross-platform/`, with the step's `env:` set by hand.
+  `yq '.jobs.<job>.steps[<n>].run'` prints one. Only the runner's own
+  platform runs. The Python runs leave a `uv.lock`, a `.venv` and a `dist/`
+  in the fixture, and none is committed.
 
 The `semrel` step returns no version, and does not fail, on any exit code from
 60 to 69. That covers both "no release needed" and a run off the release

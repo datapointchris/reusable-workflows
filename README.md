@@ -1,7 +1,7 @@
 # reusable-workflows
 
-The release, validation, image and deploy jobs every repository needs, written
-once and called with `uses:`. Six workflows ship:
+The release, validation, image, docs, cross-platform test and deploy jobs every
+repository needs, written once and called with `uses:`. These workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -13,6 +13,12 @@ once and called with `uses:`. Six workflows ship:
   only a tag calls it too. On request it builds Go binaries and primes the Go
   module proxy. Called in stages, it builds them beside the caller's gate and
   publishes only once the gate passes.
+- `cross-platform.yml` runs a Go, Python or bash library's suite on each
+  operating system and language version the caller names. Beside it, it
+  cross-compiles Go, and builds and import-checks a Python package.
+- `docs-deploy.yml` builds a MkDocs site under a pinned uv and uploads it as
+  the `site` artifact. On request it also pushes the site to the `gh-pages`
+  branch.
 - `validate-stacks.yml` runs a repository's CI from the stacks, components and
   hooks its `validate.yml` passes in: one job per stack, the pre-commit hooks,
   and a scan for findings the change adds. forge renders it from the same
@@ -23,6 +29,9 @@ once and called with `uses:`. Six workflows ship:
 - `webapp-deploy.yml` ships a web app's release to its host. It pushes the
   app's compose file with each image pinned by digest, or sends a deploy
   webhook the release again with no new commit.
+- `delete-run-artifact.yml` deletes an artifact from the caller's run once
+  the jobs that read it are done, so it lives minutes rather than its
+  retention.
 
 Copied into each repository, a workflow changes one repository at a time.
 Called by reference, as these are, one release here reaches every caller on its
@@ -107,6 +116,11 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a Go release pass after a GitHub 5xx in its log | the `semrel` step's four attempts | the tags on `origin` before each retry |
 | Why did a Python release pass after a GitHub 5xx in its log | the `release` step's three retries | the tag the failed attempt made in the checkout |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
+| Does this library's suite pass on macOS, Windows and its language floor | `cross-platform.yml` | the caller's `os` and version lists |
+| Does a core module import without the extras | `cross-platform.yml`'s `core-modules` | the package installed alone at the floor |
+| How does a docs site reach the docs hub | `docs-deploy.yml`, `deploy-target: artifact` | the `site` artifact in the caller's run |
+| How does a docs site reach GitHub Pages | `deploy-target: gh-pages` | `mkdocs.yml` in `directory`, on the default branch |
+| Why did a docs run push nothing to GitHub Pages | the gh-pages step's notice | the commit `gh-pages` last published |
 | Which checks does this repository's CI run | `validate-stacks.yml` | `stacks`, `components` and `hooks` from the caller's `validate.yml` |
 | Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the caller's passed runs on that tree, found by `caller-workflow-file` |
 | How does an image build on a runner that refuses a privileged container | `image-build.yml` on the `docker` driver | the runner's own Docker daemon |
@@ -115,6 +129,8 @@ The run stays green, and `gh release view` shows the previous release.
 | How does a build read a password it needs, or push to a registry that takes one | `openbao-build-secrets`, `openbao-registry-password` | OpenBao, as the caller's role |
 | How does a web app's host get the images this run built | `webapp-deploy.yml` with `mode: deploy` | the compose file, and each image's digest or tag |
 | How is a web app's release deployed again with no new commit | `webapp-deploy.yml` with `mode: redeploy` | the newest finished run of the release workflow at the commit |
+| How does an artifact go once its last reader is done, rather than at its retention | `delete-run-artifact.yml`, needing every reader | the caller's run's artifacts under that name |
+| Why did a deletion pass and delete nothing | its notice, and `deleted` at 0 | the run's artifacts, which an earlier attempt deleted |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
 
@@ -125,12 +141,16 @@ The called jobs run on the caller's runners, against the caller's checkout.
   or tag. Grant that scope and nothing else. A job asking for a scope the
   caller does not grant fails before it starts. `python-publish.yml` only reads
   the repository, so its calling job grants nothing beyond `contents: read`.
+  `docs-deploy.yml` asks for no scope itself. Under `deploy-target: gh-pages`
+  it pushes a branch, so that calling job grants `contents: write`. Under
+  `artifact` it only reads.
   `validate-stacks.yml`'s calling job grants `contents: read` and
   `actions: write`. Its cancel jobs cancel the run once a job fails, and
   `already-passed` reads earlier runs.
   `image-build.yml` asks for no scope, so its job holds what the call grants.
   Its section says which scope a push, a private pull and an OpenBao read each
-  need.
+  need. `delete-run-artifact.yml`'s calling job grants `actions: write`,
+  which deleting an artifact takes, and nothing else.
 
 - **The `concurrency` group**, at the top of the calling workflow. There it
   covers the publish job beside the release as well. `validate-stacks.yml` is
@@ -349,7 +369,8 @@ stages, only the publish waits:
 
 A failed gate throws away the build that ran beside it. The artifact lasts a
 day. After that, re-run all the jobs rather than the failed ones, so `build`
-keeps the files again.
+keeps the files again. A caller that calls `delete-run-artifact.yml` once
+publish passes holds the artifact for minutes rather than that day.
 
 ## `validate-stacks.yml` — a repository's CI, run from the facts its `validate.yml` passes in
 
@@ -409,6 +430,59 @@ arrives as JSON.
 - **Every Go build runs with `GOFLAGS=-trimpath`**, so a build cache restored
   on another runner finds the same keys.
 
+## `cross-platform.yml` — a library's suite on each operating system and language version it claims
+
+A library calls it from a `cross-platform.yml` of its own, which its
+`release.yml` gates on beside `validate`:
+
+```yaml
+# .github/workflows/cross-platform.yml
+name: "Cross-platform: Windows, Python 3.11, packaging"
+
+on:
+  pull_request:
+  workflow_call:                               # release.yml calls this on every push to main
+
+permissions:
+  contents: read
+
+jobs:
+  cross-platform:
+    uses: datapointchris/reusable-workflows/.github/workflows/cross-platform.yml@v1
+    with:
+      stack: python
+      os: '["ubuntu-26.04","windows-latest"]'  # Linux, and each leg the history showed a need for
+      python-versions: '["3.11","3.13"]'       # the floor first
+      core-modules: app app.errors             # import with the package installed and no extras
+      extras-modules: app.cli                  # fail to import without its extra
+```
+
+| `stack` | Jobs | Inputs it reads |
+| --- | --- | --- |
+| `go` | `go test` on each `os` and `go-versions` pair: `go build`, `go vet` and `go test -race`. Then `go build` and `go vet` on Linux for each of `targets` | `os`, `go-versions`, `targets` |
+| `python` | `pytest` on each `os` and `python-versions` pair, through `uv run --all-extras`. Then the `core-modules` check, and `uv build` with `twine check` | `os`, `python-versions`, `core-modules`, `extras-modules` |
+| `bash` | `bats tests/` on each `os`, with bats-support and bats-assert in `~/.local/lib` | `os` |
+
+- **`os` is Linux alone unless the caller names more.** A macOS or Windows leg
+  earns its place by code only that platform runs, unmocked, or by a failure
+  in its history that only that platform showed. A leg whose tests patch the
+  platform runs the same code as Linux.
+- **`floor` in `go-versions` is the Go that `go.mod` gives**, its `toolchain`
+  line where it has one. Any other entry goes to setup-go as its version, such
+  as `stable`, `oldstable` or `1.25`. setup-go fails a leg whose entry it
+  cannot resolve.
+- **The `core-modules` check installs the package alone at the first of
+  `python-versions`.** Each of `core-modules` must import. Each of
+  `extras-modules` must exist, and fail to import for want of a module outside
+  the package. The suite runs with `--all-extras`, so it cannot catch a core
+  module that imports an extra.
+- **It runs on GitHub-hosted runners only**, so it takes no `runs-on`. macOS
+  and Windows have no self-hosted pool.
+- **A `stack` it does not run fails the run**, rather than skipping every job.
+- **A check that no input carries stays a job of the caller's own**, beside the
+  call: a fuzz target, an install script, a grep for constructs the
+  language's floor lacks.
+
 ## `image-build.yml` — an image built on the runner's own Docker daemon, its layers cached in the registry
 
 ```yaml
@@ -433,7 +507,9 @@ arrives as JSON.
 | `runs-on` | required | The runner, as JSON. |
 | `push` | `false` | Push the image and write the cache. Where false, the build keeps no image unless `upload-image` is set. |
 | `upload-image` | `false` | Where `push` is false, upload the image as `image.tar`, an OCI tarball, into the `artifact` output's artifact. |
+| `ref` | the run's commit | The branch, tag or commit to check out and build. |
 | `context` | `.` | The build context, in the caller's checkout. |
+| `context-artifact` | none | An artifact of the caller's run, downloaded into the build context first. It keeps no file modes, so the Dockerfile sets an executable's mode. |
 | `file` | the context's `Dockerfile` | The Dockerfile, from the checkout's root. |
 | `target` | the last stage | The stage to build. |
 | `platforms` | `linux/amd64` | The platforms, separated by commas. |
@@ -554,6 +630,42 @@ from this repository at the commit the workflow runs from.
 The registry login runs only where `push` is true. A pull request's call logs
 in to OpenBao only where it names build secrets, and a role bound to the
 default branch refuses that login. So a pull request's call names none.
+
+## `delete-run-artifact.yml` — an artifact deleted once its last reader is done, rather than kept for its retention
+
+An artifact a run hands from one job to the next is kept for its whole
+retention, and a private repository pays for that storage by the hour. A
+caller that releases many times a day holds many copies at once. This call
+deletes the run's copies once the jobs that read them pass:
+
+```yaml
+  delete-release-artifact:
+    needs: [build, publish]                    # every job that reads the artifact
+    uses: datapointchris/reusable-workflows/.github/workflows/delete-run-artifact.yml@v1
+    permissions:
+      actions: write                           # deleting an artifact takes it, and nothing else does
+    with:
+      artifact: ${{ needs.build.outputs.artifact }}
+      runs-on: '["self-hosted","<label>"]'     # a pool, as JSON; a GitHub-hosted Ubuntu runner by default
+```
+
+- **It deletes every copy under that name, from every attempt of the run.** An
+  artifact belongs to the run rather than the attempt, so the run's listing
+  holds the copies earlier attempts uploaded. The log names each copy's id,
+  size and upload time.
+- **A run holding no copy passes with a notice, and `deleted` at 0.** So
+  re-running the job finishes a deletion that stopped partway. A copy that
+  answers 404 to its delete was gone already, and counts for nothing.
+- **`needs:` names every reader.** A failed reader skips the deletion, so
+  re-running the failed jobs still downloads the artifact. A reader skipped by
+  its own `if` skips the deletion too, unless the deletion's `if` allows for
+  it.
+- **It is a file of its own because of GitHub's startup check.** GitHub
+  refuses a run where any job of a called workflow asks more than its caller
+  grants, a job its inputs skip included. The release workflows' callers grant
+  `contents: write` alone, so a deletion job inside one would fail all of them.
+- **An empty `artifact` fails the job.** An output wired from the wrong job
+  arrives empty, and the call would otherwise delete nothing and pass.
 
 ## A release retries a GitHub 5xx inside the run before it fails
 
@@ -768,6 +880,66 @@ that accepts `Push the deploy directory` and any name ending in
 Change the gate before the first caller switches. The redeploy walk accepts
 both forms. Renaming the deploy job breaks every receiver that reads it.
 
+## `docs-deploy.yml` — a MkDocs site built under a pinned uv, uploaded as `site`, and pushed to gh-pages on request
+
+```yaml
+# .github/workflows/deploy-docs.yml
+name: Deploy Docs
+
+on:
+  push:
+    branches: [main]
+    paths:                                     # every file the build reads
+      - docs/**
+      - mkdocs.yml
+      - pyproject.toml
+      - uv.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-docs                           # two gh-pages pushes would race to force-push the branch
+  cancel-in-progress: false
+
+jobs:
+  docs:
+    uses: datapointchris/reusable-workflows/.github/workflows/docs-deploy.yml@v1
+    permissions:
+      contents: write                          # gh-pages pushes; artifact needs only read
+    with:
+      deploy-target: gh-pages                  # or artifact, which stops at the upload
+      python: "3.14"                           # set as UV_PYTHON; 3.13 by default
+      build-command: uv run --frozen --only-group docs mkdocs build --strict
+      runs-on: '["self-hosted","<label>"]'     # a pool, as JSON
+```
+
+The job checks out the caller, installs uv through setup-uv, and runs the build
+command in `directory`. It uploads `site-path` as the artifact `site`, kept for
+one day. The docs hub pulls it as soon as the run completes.
+
+- **`artifact` stops at the upload.** The docs hub pulls `site` from the
+  caller's run, which it finds by the caller's workflow path. So the artifact
+  name is fixed, and the caller's file keeps its path.
+- **`gh-pages` then runs `uv run --frozen mkdocs gh-deploy --force`, on the
+  default branch only.** A pull request's run, or a dispatch from another
+  branch, builds and uploads the site and leaves the public copy alone.
+- **A run never puts older docs back on `gh-pages`.** gh-deploy names the
+  commit it published in the branch's commit message. Where that commit
+  descends from the run's own, the step prints a notice and pushes nothing. So
+  re-running a failed job is safe after a newer run published. The caller's
+  concurrency group keeps two pushes from running at once.
+- **Any other `deploy-target` fails the run before checkout.** The input is a
+  string so that a later release can add a target without retyping it.
+- **Nothing is synced before the build command.** Its own `uv run` flags decide
+  what is installed. The default `--frozen` installs `uv.lock`'s default
+  groups. `--only-group docs` installs that group alone, and `--with mkdocs`
+  adds a tool outside the lock. The gh-pages push builds again under
+  `uv run --frozen`, so it needs mkdocs among the default groups.
+- **uv downloads the Python that `python` names where the runner has none.**
+  So a self-hosted runner needs no Python.
+
 ## Callers pin `@v1`, and a change reaches them only through a release
 
 ```bash
@@ -778,28 +950,36 @@ gh release view -R datapointchris/reusable-workflows   # the release v1 points a
 released as 2.0.0 and moves `v2`, and `v1` stays where it was. A re-run that
 finishes an older release's failed attempt never moves `v1` back onto it.
 
-Every push runs both release workflows against the projects under
-`tests/fixtures`: on a branch before it merges, and on `main` before a version
-is cut. The Python workflow computes a release without writing one. The Go
+Every push runs both release workflows, and each stack of `cross-platform.yml`,
+against the projects under `tests/fixtures`: on a branch before it merges, and
+on `main` before a version is cut. The Python workflow computes a release without writing one. The Go
 workflow builds a goreleaser snapshot. On a branch, both finish steps also
 create a release on GitHub itself, on scratch tags the run deletes.
 `python-publish.yml`'s build and upload steps run in the bats suite, against a
 local pypiserver that already holds part of the release. `validate-stacks.yml`
 runs against `tests/fixtures/validate-stacks`, one project for each stack with
-a job. Every one of its jobs runs on `main` as on a branch. `webapp-deploy.yml`
-pushes a fixture's deploy directory to ghcr.io twice, and its redeploy steps
-run in the bats suite against a stub of the Actions API and the webhook.
+a job. Every one of its jobs runs on `main` as on a branch.
+`delete-run-artifact.yml` deletes what the staged build kept, once its last
+reader passes, then runs again with nothing left. A job after both reads the
+run's whole artifact listing, and fails where a copy is still there.
+`docs-deploy.yml` builds the site under `tests/fixtures/docs`, and a job after it
+checks that the `site` artifact holds the page's `index.html`.
+`webapp-deploy.yml` pushes a fixture's deploy directory to ghcr.io twice, and
+its redeploy steps run in the bats suite against a stub of the Actions API and
+the webhook.
 
 `image-build.yml` builds an image twice on each buildx driver, on GitHub-hosted
 runners. The first call pushes it and its cache to ghcr.io. The second, on a
 fresh runner, reads that cache without a secret that every `RUN` needs, so it
-passes only where each step came from the cache. A following job loads the
-second call's artifact and runs the image. The bats suite runs the step that
+passes only where each step came from the cache. A third call names `ref` and
+takes `suffix.txt` from a `context-artifact`. A following job loads each
+artifact and runs each image. The bats suite runs the step that
 reads OpenBao through the login script, against a stand-in.
 
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,
-uv, twine, ORAS, python-semantic-release by its version on PyPI, and the
-BuildKit image the `docker-container` driver starts. semantic-release
+uv, twine, ORAS, bats and its two helpers, python-semantic-release by its
+version on PyPI, and the BuildKit image the `docker-container` driver starts.
+semantic-release
 and each of its plugins are downloaded from their GitHub releases and checked
 against a sha256 in the workflow. So semantic-release never asks its plugin
 registry for a plugin. That registry serves both the plugin and its checksum.

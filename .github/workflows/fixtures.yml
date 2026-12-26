@@ -112,6 +112,123 @@ jobs:
           GORELEASER_DIST: ${{ runner.temp }}/goreleaser-dist
         run: tests/finish-release-against-github.sh
 
+  # Each stack of cross-platform.yml against a project of its own, and each
+  # runner kind at least once. macOS runs on the bash stack alone: a hosted
+  # macOS runner can queue long enough that a run is canceled, and this
+  # workflow gates every release here.
+  cross-platform-go:
+    uses: ./.github/workflows/cross-platform.yml
+    with:
+      stack: go
+      directory: tests/fixtures/cross-platform/go
+      os: '["ubuntu-26.04","windows-latest"]'
+      targets: linux/arm64 darwin/arm64 windows/amd64
+
+  cross-platform-python:
+    uses: ./.github/workflows/cross-platform.yml
+    with:
+      stack: python
+      directory: tests/fixtures/cross-platform/python
+      os: '["ubuntu-26.04","windows-latest"]'
+      core-modules: crossplatform_fixture
+      extras-modules: crossplatform_fixture.toml_output
+
+  cross-platform-bash:
+    uses: ./.github/workflows/cross-platform.yml
+    with:
+      stack: bash
+      directory: tests/fixtures/cross-platform/bash
+      os: '["ubuntu-26.04","macos-latest"]'
+
+  # The calling job grants only contents: read, as every artifact caller does,
+  # so a job asking for more fails here first.
+  docs-deploy:
+    uses: ./.github/workflows/docs-deploy.yml
+    with:
+      deploy-target: artifact
+      directory: tests/fixtures/docs
+
+  # The fixture's one page builds to index.html at the site's root. An upload
+  # missing it means site-path and the build's output directory differ.
+  docs-deploy-site:
+    needs: docs-deploy
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: ${{ runner.temp }}/site
+
+      - name: Check the site artifact holds the fixture's index.html
+        env:
+          SITE: ${{ runner.temp }}/site
+        run: |
+          if [ ! -f "${SITE}/index.html" ]; then
+            echo "::error::the site artifact holds no index.html"
+            ls -la "$SITE"
+            exit 1
+          fi
+
+  # delete-run-artifact.yml on what staged-build kept, once its last reader
+  # passed. On a branch that reader is finish-against-github. On main that job
+  # skips by its own if, and nothing reads the artifact.
+  delete-run-artifact-of-staged-build:
+    needs: [staged-build, finish-against-github]
+    if: >-
+      ${{ !cancelled() && needs.staged-build.result == 'success' &&
+      (needs.finish-against-github.result == 'success' || github.ref == 'refs/heads/main') }}
+    uses: ./.github/workflows/delete-run-artifact.yml
+    permissions:
+      actions: write
+    with:
+      artifact: ${{ needs.staged-build.outputs.artifact }}
+
+  # The same call once nothing is left, as a re-run of the job finds the run.
+  delete-run-artifact-with-none-left:
+    needs: [staged-build, delete-run-artifact-of-staged-build]
+    uses: ./.github/workflows/delete-run-artifact.yml
+    permissions:
+      actions: write
+    with:
+      artifact: ${{ needs.staged-build.outputs.artifact }}
+
+  # This listing reads every artifact of the run, with no name filter. So a
+  # deletion whose own listing matched nothing leaves a copy here, and fails.
+  delete-run-artifact-left-no-copy:
+    needs:
+      - staged-build
+      - delete-run-artifact-of-staged-build
+      - delete-run-artifact-with-none-left
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+    steps:
+      - name: Check the first call deleted the artifact, the second found none, and the run holds no copy
+        # A shell named bash runs with pipefail, so a failed listing fails the
+        # step rather than reading as empty.
+        shell: bash
+        env:
+          ARTIFACT: ${{ needs.staged-build.outputs.artifact }}
+          FIRST: ${{ needs.delete-run-artifact-of-staged-build.outputs.deleted }}
+          SECOND: ${{ needs.delete-run-artifact-with-none-left.outputs.deleted }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "$ARTIFACT" ]; then
+            echo "::error::staged-build named no artifact, so there was nothing to check"
+            exit 1
+          fi
+          if [[ ! $FIRST =~ ^[1-9][0-9]*$ ]] || [ "$SECOND" != 0 ]; then
+            echo "::error::the first call deleted '${FIRST}' copies and the second '${SECOND}', where at least 1 and then 0 were expected"
+            exit 1
+          fi
+          left=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" |
+            jq -r --arg name "$ARTIFACT" '.artifacts[] | select(.name == $name) | .id')
+          if [ -n "$left" ]; then
+            echo "::error::the run still holds ${ARTIFACT}, as artifact ${left//$'\n'/, }"
+            exit 1
+          fi
+          echo "the first call deleted ${FIRST} copies of ${ARTIFACT}, the second found none, and the run holds no copy"
+
   # image-build.yml builds tests/fixtures/image twice on each buildx driver.
   # The publish call pushes the image and writes the registry cache. The
   # rebuild call, on a fresh runner, reads that cache with no github_token
@@ -194,12 +311,53 @@ jobs:
       driver: docker-container
       upload-image: true
 
+  # A caller's earlier job hands the build a file through context-artifact.
+  # This one replaces the context's suffix.txt, so the image prints the
+  # artifact's words only where the download landed in the context. ref names
+  # the run's own commit, which a caller naming a tag checks out the same way.
+  image-build-context-artifact:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Write the suffix the build takes from the artifact
+        run: |
+          mkdir -p "$RUNNER_TEMP/context-artifact"
+          echo "from the caller's artifact" > "$RUNNER_TEMP/context-artifact/suffix.txt"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-build-context-artifact-${{ github.run_id }}
+          path: ${{ runner.temp }}/context-artifact/suffix.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  image-build-from-artifact-docker:
+    needs: image-build-context-artifact
+    uses: ./.github/workflows/image-build.yml
+    permissions:
+      contents: read
+      packages: read
+    with:
+      image: ghcr.io/${{ github.repository }}/image-build-fixture
+      tags: type=raw,value=${{ github.run_id }}-from-artifact
+      cache-ref: ghcr.io/${{ github.repository }}/image-build-fixture:buildcache-${{ github.run_id }}-from-artifact
+      ref: ${{ github.sha }}
+      context: tests/fixtures/image
+      context-artifact: image-build-context-artifact-${{ github.run_id }}
+      file: tests/fixtures/image/Dockerfile
+      target: fixture
+      build-args: GREETING=hello
+      runs-on: '"ubuntu-26.04"'
+      driver: docker
+      upload-image: true
+      github-token-secret: true
+
   image-build-run:
     needs:
       - image-build-publish-docker
       - image-build-rebuild-docker
       - image-build-publish-docker-container
       - image-build-rebuild-docker-container
+      - image-build-from-artifact-docker
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/download-artifact@v8
@@ -211,6 +369,11 @@ jobs:
         with:
           name: ${{ needs.image-build-rebuild-docker-container.outputs.artifact }}
           path: ${{ runner.temp }}/docker-container
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.image-build-from-artifact-docker.outputs.artifact }}
+          path: ${{ runner.temp }}/from-artifact
 
       - name: Check each publish named a digest, then load each rebuild's image and run it
         env:
@@ -235,6 +398,14 @@ jobs:
             fi
             echo "the $driver driver's image printed: $got"
           done
+          docker load -i "$RUNNER_TEMP/from-artifact/image.tar"
+          got=$(docker run --rm "$IMAGE:$RUN_ID-from-artifact")
+          want="hello from the caller's artifact"
+          if [ "$got" != "$want" ]; then
+            echo "::error::the context-artifact build printed '${got}', where '${want}' was expected"
+            exit 1
+          fi
+          echo "the context-artifact build printed: $got"
 
   # Each run adds its images and caches to the package, so each run removes
   # the versions over a day old. A run still in flight has nothing that old.
