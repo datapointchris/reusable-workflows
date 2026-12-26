@@ -112,6 +112,66 @@ jobs:
           GORELEASER_DIST: ${{ runner.temp }}/goreleaser-dist
         run: tests/finish-release-against-github.sh
 
+  # delete-run-artifact.yml on what staged-build kept, once its last reader
+  # passed. On a branch that reader is finish-against-github. On main that job
+  # skips by its own if, and nothing reads the artifact.
+  delete-run-artifact-of-staged-build:
+    needs: [staged-build, finish-against-github]
+    if: >-
+      ${{ !cancelled() && needs.staged-build.result == 'success' &&
+      (needs.finish-against-github.result == 'success' || github.ref == 'refs/heads/main') }}
+    uses: ./.github/workflows/delete-run-artifact.yml
+    permissions:
+      actions: write
+    with:
+      artifact: ${{ needs.staged-build.outputs.artifact }}
+
+  # The same call once nothing is left, as a re-run of the job finds the run.
+  delete-run-artifact-with-none-left:
+    needs: [staged-build, delete-run-artifact-of-staged-build]
+    uses: ./.github/workflows/delete-run-artifact.yml
+    permissions:
+      actions: write
+    with:
+      artifact: ${{ needs.staged-build.outputs.artifact }}
+
+  # This listing reads every artifact of the run, with no name filter. So a
+  # deletion whose own listing matched nothing leaves a copy here, and fails.
+  delete-run-artifact-left-no-copy:
+    needs:
+      - staged-build
+      - delete-run-artifact-of-staged-build
+      - delete-run-artifact-with-none-left
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+    steps:
+      - name: Check the first call deleted the artifact, the second found none, and the run holds no copy
+        # A shell named bash runs with pipefail, so a failed listing fails the
+        # step rather than reading as empty.
+        shell: bash
+        env:
+          ARTIFACT: ${{ needs.staged-build.outputs.artifact }}
+          FIRST: ${{ needs.delete-run-artifact-of-staged-build.outputs.deleted }}
+          SECOND: ${{ needs.delete-run-artifact-with-none-left.outputs.deleted }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "$ARTIFACT" ]; then
+            echo "::error::staged-build named no artifact, so there was nothing to check"
+            exit 1
+          fi
+          if [[ ! $FIRST =~ ^[1-9][0-9]*$ ]] || [ "$SECOND" != 0 ]; then
+            echo "::error::the first call deleted '${FIRST}' copies and the second '${SECOND}', where at least 1 and then 0 were expected"
+            exit 1
+          fi
+          left=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" |
+            jq -r --arg name "$ARTIFACT" '.artifacts[] | select(.name == $name) | .id')
+          if [ -n "$left" ]; then
+            echo "::error::the run still holds ${ARTIFACT}, as artifact ${left//$'\n'/, }"
+            exit 1
+          fi
+          echo "the first call deleted ${FIRST} copies of ${ARTIFACT}, the second found none, and the run holds no copy"
+
   # image-build.yml builds tests/fixtures/image twice on each buildx driver.
   # The publish call pushes the image and writes the registry cache. The
   # rebuild call, on a fresh runner, reads that cache with no github_token

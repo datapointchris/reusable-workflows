@@ -22,7 +22,8 @@ jobs:
       contents: read
 
   # actions: write is for validate-stacks.yml's fixture, whose cancel jobs
-  # cancel the run once a job fails. packages: write is for the image-build
+  # cancel the run once a job fails, and for delete-run-artifact.yml's, which
+  # deletes what staged-build kept. packages: write is for the image-build
   # fixtures, which push to and prune their package on ghcr.io.
   fixtures:
     needs: validate

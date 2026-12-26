@@ -1,7 +1,7 @@
 # reusable-workflows
 
 The release, validation and image jobs every repository needs, written once and
-called with `uses:`. Five workflows ship:
+called with `uses:`. These workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -20,6 +20,9 @@ called with `uses:`. Five workflows ship:
 - `image-build.yml` builds a Docker image with buildx. A publishing call
   pushes it and writes its layer cache to the registry. Any other call reads
   that cache, and can hand the image to the caller's next job as an artifact.
+- `delete-run-artifact.yml` deletes an artifact from the caller's run once
+  the jobs that read it are done, so it lives minutes rather than its
+  retention.
 
 Copied into each repository, a workflow changes one repository at a time.
 Called by reference, as these are, one release here reaches every caller on its
@@ -110,6 +113,8 @@ The run stays green, and `gh release view` shows the previous release.
 | Why does an image build on an empty runner take its layers from the cache | `image-build.yml`'s `cache-ref` | the cache the last push wrote |
 | How does the next job run an image that was not pushed | `image-build.yml`'s `upload-image`, then its `artifact` output | `image.tar` in that artifact |
 | How does a build read a password it needs, or push to a registry that takes one | `openbao-build-secrets`, `openbao-registry-password` | OpenBao, as the caller's role |
+| How does an artifact go once its last reader is done, rather than at its retention | `delete-run-artifact.yml`, needing every reader | the caller's run's artifacts under that name |
+| Why did a deletion pass and delete nothing | its notice, and `deleted` at 0 | the run's artifacts, which an earlier attempt deleted |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
 
@@ -125,7 +130,8 @@ The called jobs run on the caller's runners, against the caller's checkout.
   `already-passed` reads earlier runs.
   `image-build.yml` asks for no scope, so its job holds what the call grants.
   Its section says which scope a push, a private pull and an OpenBao read each
-  need.
+  need. `delete-run-artifact.yml`'s calling job grants `actions: write`,
+  which deleting an artifact takes, and nothing else.
 
 - **The `concurrency` group**, at the top of the calling workflow. There it
   covers the publish job beside the release as well. `validate-stacks.yml` is
@@ -344,7 +350,8 @@ stages, only the publish waits:
 
 A failed gate throws away the build that ran beside it. The artifact lasts a
 day. After that, re-run all the jobs rather than the failed ones, so `build`
-keeps the files again.
+keeps the files again. A caller that calls `delete-run-artifact.yml` once
+publish passes holds the artifact for minutes rather than that day.
 
 ## `validate-stacks.yml` — a repository's CI, run from the facts its `validate.yml` passes in
 
@@ -550,6 +557,42 @@ The registry login runs only where `push` is true. A pull request's call logs
 in to OpenBao only where it names build secrets, and a role bound to the
 default branch refuses that login. So a pull request's call names none.
 
+## `delete-run-artifact.yml` — an artifact deleted once its last reader is done, rather than kept for its retention
+
+An artifact a run hands from one job to the next is kept for its whole
+retention, and a private repository pays for that storage by the hour. A
+caller that releases many times a day holds many copies at once. This call
+deletes the run's copies once the jobs that read them pass:
+
+```yaml
+  delete-release-artifact:
+    needs: [build, publish]                    # every job that reads the artifact
+    uses: datapointchris/reusable-workflows/.github/workflows/delete-run-artifact.yml@v1
+    permissions:
+      actions: write                           # deleting an artifact takes it, and nothing else does
+    with:
+      artifact: ${{ needs.build.outputs.artifact }}
+      runs-on: '["self-hosted","<label>"]'     # a pool, as JSON; a GitHub-hosted Ubuntu runner by default
+```
+
+- **It deletes every copy under that name, from every attempt of the run.** An
+  artifact belongs to the run rather than the attempt, so the run's listing
+  holds the copies earlier attempts uploaded. The log names each copy's id,
+  size and upload time.
+- **A run holding no copy passes with a notice, and `deleted` at 0.** So
+  re-running the job finishes a deletion that stopped partway. A copy that
+  answers 404 to its delete was gone already, and counts for nothing.
+- **`needs:` names every reader.** A failed reader skips the deletion, so
+  re-running the failed jobs still downloads the artifact. A reader skipped by
+  its own `if` skips the deletion too, unless the deletion's `if` allows for
+  it.
+- **It is a file of its own because of GitHub's startup check.** GitHub
+  refuses a run where any job of a called workflow asks more than its caller
+  grants, a job its inputs skip included. The release workflows' callers grant
+  `contents: write` alone, so a deletion job inside one would fail all of them.
+- **An empty `artifact` fails the job.** An output wired from the wrong job
+  arrives empty, and the call would otherwise delete nothing and pass.
+
 ## A release retries a GitHub 5xx inside the run before it fails
 
 `go-semantic-release.yml` runs semantic-release up to four times, 15, 30 and
@@ -686,6 +729,9 @@ create a release on GitHub itself, on scratch tags the run deletes.
 local pypiserver that already holds part of the release. `validate-stacks.yml`
 runs against `tests/fixtures/validate-stacks`, one project for each stack with
 a job. Every one of its jobs runs on `main` as on a branch.
+`delete-run-artifact.yml` deletes what the staged build kept, once its last
+reader passes, then runs again with nothing left. A job after both reads the
+run's whole artifact listing, and fails where a copy is still there.
 
 `image-build.yml` builds an image twice on each buildx driver, on GitHub-hosted
 runners. The first call pushes it and its cache to ghcr.io. The second, on a
