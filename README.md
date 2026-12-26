@@ -1,7 +1,7 @@
 # reusable-workflows
 
-The release, validation, image, docs and cross-platform test jobs every repository
-needs, written once and called with `uses:`. These workflows ship:
+The release, validation, image, docs, cross-platform test and deploy jobs every
+repository needs, written once and called with `uses:`. These workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -26,6 +26,9 @@ needs, written once and called with `uses:`. These workflows ship:
 - `image-build.yml` builds a Docker image with buildx. A publishing call
   pushes it and writes its layer cache to the registry. Any other call reads
   that cache, and can hand the image to the caller's next job as an artifact.
+- `webapp-deploy.yml` ships a web app's release to its host. It pushes the
+  app's compose file with each image pinned by digest, or sends a deploy
+  webhook the release again with no new commit.
 - `delete-run-artifact.yml` deletes an artifact from the caller's run once
   the jobs that read it are done, so it lives minutes rather than its
   retention.
@@ -124,6 +127,8 @@ The run stays green, and `gh release view` shows the previous release.
 | Why does an image build on an empty runner take its layers from the cache | `image-build.yml`'s `cache-ref` | the cache the last push wrote |
 | How does the next job run an image that was not pushed | `image-build.yml`'s `upload-image`, then its `artifact` output | `image.tar` in that artifact |
 | How does a build read a password it needs, or push to a registry that takes one | `openbao-build-secrets`, `openbao-registry-password` | OpenBao, as the caller's role |
+| How does a web app's host get the images this run built | `webapp-deploy.yml` with `mode: deploy` | the compose file, and each image's digest or tag |
+| How is a web app's release deployed again with no new commit | `webapp-deploy.yml` with `mode: redeploy` | the newest finished run of the release workflow at the commit |
 | How does an artifact go once its last reader is done, rather than at its retention | `delete-run-artifact.yml`, needing every reader | the caller's run's artifacts under that name |
 | Why did a deletion pass and delete nothing | its notice, and `deleted` at 0 | the run's artifacts, which an earlier attempt deleted |
 
@@ -779,6 +784,102 @@ One job of a run prints it, and the step is skipped in every other job:
 A re-run of a commit that is already released names that release again. A run
 under `noop` or `dry` prints nothing, and neither does a failed job.
 
+## `webapp-deploy.yml` — a web app's compose file pushed with each image pinned by digest, or its release sent to the deploy webhook again
+
+A web app's host runs its deploy directory: the app's compose file with each
+image pinned to a digest, pushed with ORAS as
+`<deploy-directory>:sha-<the commit's first 12 characters>`. A deploy receiver
+pulls that version once the release run finishes. `mode` picks one of two
+jobs.
+
+`mode: deploy` pushes the deploy directory. It runs after the image builds, in
+the same run:
+
+```yaml
+  deploy-directory:
+    name: Push the deploy directory      # what a skipped call is listed as
+    needs: [image-api, image-web]
+    uses: datapointchris/reusable-workflows/.github/workflows/webapp-deploy.yml@v1
+    permissions:
+      contents: read
+      packages: write                    # pushes to ghcr.io with the job's token
+    with:
+      mode: deploy
+      deploy-directory: ghcr.io/<owner>/<app>/deploy
+      images: |                          # <an image line's whole value>=<what pins it>
+        <app>-api=ghcr.io/<owner>/<app>-api@${{ needs.image-api.outputs.digest }}
+        ghcr.io/<owner>/<app>-web:latest=ghcr.io/<owner>/<app>-web:${{ needs.image-web.outputs.version }}
+```
+
+- **Each pin replaces the one image line whose whole value it names.** The
+  registry resolves a reference by tag to its digest, so the line names a
+  digest either way.
+- **A line no pin names stays as written**, such as a database pulled by its
+  tag. A line that names neither a tag nor a digest fails the render, because
+  the host would pull whatever `:latest` is then.
+- **A published version is never replaced.** A re-run that renders the same
+  bytes pushes nothing, and other bytes under a published version fail the
+  job. Every push is pulled back by its tag and compared byte for byte.
+  ghcr.io can answer "not found" for a tag just after its push, so the
+  read-back waits up to 30 seconds for the tag.
+- **A registry that takes a password from OpenBao** takes `registry`,
+  `registry-username`, `openbao-registry-password` and `openbao-role`. Its
+  calling job grants `id-token: write` in place of `packages: write`. A
+  registry served over plain HTTP also takes `plain-http: true`. The job logs
+  in through this repository's `release/with-openbao-login`, read at the
+  workflow's commit, at the `BAO_ADDR` in the runner's environment.
+- **The OIDC token names this file as its `job_workflow_ref`, and the caller's
+  workflow as its `workflow_ref`.** Each caller's job presents the same
+  `job_workflow_ref`. So a role that accepts this file binds `workflow_ref` to
+  the caller's own workflow files, or any workflow on the branch that calls this
+  file logs in as that role. Change the role before the caller switches, or its
+  push stops where OpenBao refuses the role.
+
+`mode: redeploy` sends the receiver the newest finished run of the caller's
+release workflow at the dispatched commit, as GitHub's `workflow_run.completed`
+would. It rebuilds nothing:
+
+```yaml
+on:
+  workflow_dispatch:
+
+jobs:
+  redeploy:
+    uses: datapointchris/reusable-workflows/.github/workflows/webapp-deploy.yml@v1
+    permissions:
+      actions: read                      # reads the release runs and their jobs
+    with:
+      mode: redeploy
+      webhook-url: https://<receiver>/hooks/<app>
+      release-workflow: release.yml      # the file whose runs the receiver deploys
+    secrets:
+      WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+```
+
+- **`X-Hub-Signature-256` is an HMAC-SHA256 of the payload under
+  `WEBHOOK_SECRET`.** The key reaches openssl on stdin, never a command line.
+- **A release run can succeed without pushing a deploy directory**, where its
+  push changed nothing the images read. So redeploy sends the newest run, at or
+  before the commit's, in which the deploy job succeeded. A failed run is sent
+  as it is.
+- **`jobs-the-receiver-also-requires` names any other job the receiver
+  requires**, such as a browser test. The walk passes a run where one of them
+  did not succeed.
+
+A receiver that reads job names finds the deploy job in one of two forms:
+
+- **Where the calling job runs**, the jobs API lists `<calling job's name> /
+  Push the deploy directory`.
+- **Where the calling job is skipped**, it lists one job under the calling job's
+  name alone, with no called job.
+
+A calling job named `Push the deploy directory`, as above, is listed under
+that name when skipped, as a deploy job of the caller's own would be. A gate
+that accepts `Push the deploy directory` and any name ending in
+`/ Push the deploy directory` then works before and after a caller switches.
+Change the gate before the first caller switches. The redeploy walk accepts
+both forms. Renaming the deploy job breaks every receiver that reads it.
+
 ## `docs-deploy.yml` — a MkDocs site built under a pinned uv, uploaded as `site`, and pushed to gh-pages on request
 
 ```yaml
@@ -863,6 +964,9 @@ reader passes, then runs again with nothing left. A job after both reads the
 run's whole artifact listing, and fails where a copy is still there.
 `docs-deploy.yml` builds the site under `tests/fixtures/docs`, and a job after it
 checks that the `site` artifact holds the page's `index.html`.
+`webapp-deploy.yml` pushes a fixture's deploy directory to ghcr.io twice, and
+its redeploy steps run in the bats suite against a stub of the Actions API and
+the webhook.
 
 `image-build.yml` builds an image twice on each buildx driver, on GitHub-hosted
 runners. The first call pushes it and its cache to ghcr.io. The second, on a
@@ -873,8 +977,8 @@ artifact and runs each image. The bats suite runs the step that
 reads OpenBao through the login script, against a stand-in.
 
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,
-uv, twine, bats and its two helpers, python-semantic-release by its version on
-PyPI, and the BuildKit image the `docker-container` driver starts.
+uv, twine, ORAS, bats and its two helpers, python-semantic-release by its
+version on PyPI, and the BuildKit image the `docker-container` driver starts.
 semantic-release
 and each of its plugins are downloaded from their GitHub releases and checked
 against a sha256 in the workflow. So semantic-release never asks its plugin

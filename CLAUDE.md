@@ -8,8 +8,8 @@ README says what each one does and what a caller writes.
 
 - `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
   `go-semantic-release.yml`, `image-build.yml`, `delete-run-artifact.yml`,
-  `docs-deploy.yml` and `cross-platform.yml` are the product. Each carries its
-  inputs and outputs under `on.workflow_call`.
+  `docs-deploy.yml`, `cross-platform.yml` and `webapp-deploy.yml` are the
+  product. Each carries its inputs and outputs under `on.workflow_call`.
 - `.github/workflows/validate-stacks.yml` is the product too, and forge renders
   it whole. `forge repos plan shared-validate` exits 1 where the committed file
   differs from forge's render, and `forge repos apply shared-validate` rewrites
@@ -25,13 +25,16 @@ README says what each one does and what a caller writes.
   prunes. A third call checks `ref` and `context-artifact`. It builds
   `tests/fixtures/docs` through `docs-deploy.yml`. It runs each stack of
   `cross-platform.yml` against its project under
-  `tests/fixtures/cross-platform/`. On a branch it also runs both `finish` steps and the staged `upload`
-  step against GitHub itself, through `tests/finish-release-against-github.sh`,
-  on scratch tags it deletes. That job waits for `validate-stacks`, whose
-  cancel jobs would stop it mid-write. Once that job passes, or on main where
-  it skips, `delete-run-artifact.yml` deletes `staged-build`'s artifact and
-  runs again with nothing left. `delete-run-artifact-left-no-copy` then fails
-  where the run's unfiltered listing still holds a copy.
+  `tests/fixtures/cross-platform/`. It pushes `tests/fixtures/webapp`'s deploy
+  directory to ghcr.io through `webapp-deploy.yml`, and prunes the packages
+  that leaves. On a branch it also runs both `finish` steps and the staged
+  `upload` step against GitHub itself, through
+  `tests/finish-release-against-github.sh`, on scratch tags it deletes. That
+  job waits for `validate-stacks`, whose cancel jobs would stop it mid-write.
+  Once that job passes, or on main where it skips, `delete-run-artifact.yml`
+  deletes `staged-build`'s artifact and runs again with nothing left.
+  `delete-run-artifact-left-no-copy` then fails where the run's unfiltered
+  listing still holds a copy.
 - forge's tests cover `validate-stacks.yml`'s `already-passed` step against
   recorded API payloads, so this repository holds no bats suite for it.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
@@ -44,7 +47,8 @@ README says what each one does and what a caller writes.
 - `.github/workflows/validate.yml`, `.pre-commit-config.yaml`,
   `release/with-openbao-login` and the lint configs are generated from shared
   templates. A hand edit is overwritten on the next regeneration.
-  `image-build.yml` runs `release/with-openbao-login` to read OpenBao.
+  `image-build.yml` and `webapp-deploy.yml` run `release/with-openbao-login`
+  to read OpenBao.
 
 ## What breaks callers
 
@@ -72,10 +76,14 @@ on their next run.
   `actions: write`.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
-- **`image-build.yml` fetches `release/with-openbao-login` by its path.** It
-  reads raw.githubusercontent.com at the commit the workflow runs from, which a
-  public repository serves without a token. A commit that moves the script and
-  leaves that path behind breaks every image build that reads OpenBao.
+- **`image-build.yml` and `webapp-deploy.yml` fetch `release/with-openbao-login`
+  by its path.** Each reads raw.githubusercontent.com at the commit the
+  workflow runs from, which a public repository serves without a token. A
+  commit that moves the script and leaves that path behind breaks every image
+  build and deploy that reads OpenBao.
+- **Renaming `webapp-deploy.yml`'s deploy job breaks every receiver that reads
+  its name.** A deploy receiver gates on `Push the deploy directory`, so the
+  name is as much an interface as an input. It releases as a major.
 - **Caller-level `env` does not reach a called workflow.** Anything a workflow
   needs from the caller is an input.
 - **A change reaches callers only through a release.** A regeneration commits
@@ -104,7 +112,9 @@ Under `stage: publish`, the upload reads the `released` step's version, and
 `released` skips where `tip` sets `superseded`. `stage: version` and
 `stage: build` write nothing to the remote, so neither runs `tip`.
 `image-build.yml` pushes an image and writes no tag or release, so it runs no
-`tip` either.
+`tip` either. `webapp-deploy.yml` writes no git ref. Its deploy directory is
+versioned by the commit, and a push refuses other bytes under a published
+version.
 
 `docs-deploy.yml`'s gh-pages push takes a narrower check instead. Its caller's
 `paths` filter starts no run for a later push that skips the docs. A push
@@ -181,6 +191,9 @@ where its tool is pinned:
 - BuildKit, for the `docker-container` driver, by the `image=` reference in
   `image-build.yml`'s setup-buildx-action `driver-opts`, by version and
   digest. The `docker` driver runs the BuildKit inside the runner's daemon.
+- ORAS by the `ORAS_VERSION` of `webapp-deploy.yml`'s `oras` step, which checks
+  the linux amd64 build against the `ORAS_SHA256` beside it. `fixtures.yml`
+  pushes and pulls through it on every branch push.
 
 A pin moves only in a commit here. `fixtures.yml` runs both release workflows
 and `docs-deploy.yml` at their pins before any caller sees them. It does not

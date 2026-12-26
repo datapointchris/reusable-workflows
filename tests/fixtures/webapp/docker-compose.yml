@@ -1,0 +1,10 @@
+# webapp-deploy.yml's deploy fixture. The database names a third-party image
+# by its tag, so it stays as written. The api names a local image and the web a
+# moving tag, and fixtures.yml pins each to the image its run pushed.
+services:
+  database:
+    image: postgres:16-alpine
+  api:
+    image: webapp-fixture-api
+  web:
+    image: ghcr.io/example/webapp-fixture-web:latest
