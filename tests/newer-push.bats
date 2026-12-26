@@ -72,6 +72,15 @@ python_run() {
   SUPERSEDED=$superseded TAG=$tag run_step python-semantic-release.yml release outcome
 }
 
+# The same for go-release-assets.yml, whose caller worked out the tag.
+#
+# Usage: assets_run <run's commit> <tag>
+assets_run() {
+  export GITHUB_SHA=$1
+  TAG=$2 run_step go-release-assets.yml publish tip >/dev/null || return 1
+  SUPERSEDED=$(step_output superseded) TAG=$2 run_step go-release-assets.yml publish outcome
+}
+
 # Usage: assert_outcome <what the run did>
 assert_outcome() {
   assert_success
@@ -214,7 +223,34 @@ EOF
   assert_outcome "nothing to release"
 }
 
+@test "assets: a run the branch has moved past releases its own commit, whatever another stream tagged" {
+  lightweight_tag "$REPO" v0.4.0 "$SECOND"
+  run assets_run "$FIRST" cli/v0.1.0
+  assert_outcome "published cli/v0.1.0"
+}
+
+@test "assets: a run past a workflow change leaves the release to the newer push" {
+  push_workflow_change
+  run assets_run "$FIRST" cli/v0.1.0
+  assert_outcome "left to a newer push"
+}
+
+@test "assets: a re-run finishing its own tag goes on after a workflow change" {
+  lightweight_tag "$REPO" cli/v0.1.0 "$FIRST"
+  push_workflow_change
+  run assets_run "$FIRST" cli/v0.1.0
+  assert_outcome "published cli/v0.1.0"
+}
+
+@test "assets: a re-run of a commit a newer release of its stream holds leaves that release alone" {
+  lightweight_tag "$REPO" cli/v0.1.0 "$SECOND"
+  run assets_run "$FIRST" cli/v0.1.1
+  assert_outcome "left to a newer push"
+}
+
 @test "the release and finish steps skip a superseded run" {
+  run step_runs go-release-assets.yml publish publish steps.tip.outputs.superseded=true
+  assert_failure
   superseded=steps.tip.outputs.superseded=true
   run step_runs go-semantic-release.yml semver semrel "$superseded"
   assert_failure

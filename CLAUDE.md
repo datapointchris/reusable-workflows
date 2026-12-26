@@ -7,8 +7,8 @@ README says what each one does and what a caller writes.
 ## Layout
 
 - `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
-  `go-semantic-release.yml`, `image-build.yml` and `delete-run-artifact.yml`
-  are the product. Each carries its inputs and outputs under
+  `go-semantic-release.yml`, `go-release-assets.yml`, `image-build.yml` and
+  `delete-run-artifact.yml` are the product. Each carries its inputs and outputs under
   `on.workflow_call`.
 - `.github/workflows/validate-stacks.yml` is the product too, and forge renders
   it whole. `forge repos plan shared-validate` exits 1 where the committed file
@@ -29,6 +29,12 @@ README says what each one does and what a caller writes.
   it skips, `delete-run-artifact.yml` deletes `staged-build`'s artifact and
   runs again with nothing left. `delete-run-artifact-left-no-copy` then fails
   where the run's unfiltered listing still holds a copy.
+- On a branch, `fixtures.yml` also publishes `tests/fixtures/go` through
+  `go-release-assets.yml` on a scratch tag, also after `validate-stacks`.
+  `tests/go-release-assets-against-github.sh` then checks the release's assets,
+  runs the Linux binary and deletes the release and its tag. A
+  `delete-run-artifact.yml` call deletes the call's artifact, and
+  `go-release-assets-left-no-artifact` fails where a copy remains.
 - forge's tests cover `validate-stacks.yml`'s `already-passed` step against
   recorded API payloads, so this repository holds no bats suite for it.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
@@ -60,7 +66,9 @@ on their next run.
   grant `contents: read` and `actions: write`. `image-build.yml` asks for no
   scope, so its job holds what the call grants, and a scope added to it would
   fail every call that lacks it. `delete-run-artifact.yml`'s callers grant
-  `actions: write`.
+  `actions: write`. `go-release-assets.yml`'s callers grant `contents: write`
+  and `id-token: write`, the second for `save-release-caches` alone. So
+  `release.yml`'s call of `fixtures.yml` grants `id-token: write` too.
 - **A job that needs a scope the release workflows' callers lack goes in a
   workflow of its own.** GitHub checks every job of a called workflow at
   startup, a job its inputs skip included. So one such job inside
@@ -100,6 +108,8 @@ A new step that pushes, tags or creates a release takes the same condition.
 Under `stage: publish`, the upload reads the `released` step's version, and
 `released` skips where `tip` sets `superseded`. `stage: version` and
 `stage: build` write nothing to the remote, so neither runs `tip`.
+`go-release-assets.yml`'s `tip` reads the stream from the tag's part before its
+version, so a newer tag of another stream never supersedes a run.
 `image-build.yml` pushes an image and writes no tag or release, so it runs no
 `tip` either.
 

@@ -13,6 +13,9 @@ called with `uses:`. These workflows ship:
   only a tag calls it too. On request it builds Go binaries and primes the Go
   module proxy. Called in stages, it builds them beside the caller's gate and
   publishes only once the gate passes.
+- `go-release-assets.yml` builds a Go program for each platform and publishes
+  the archives as the release of a tag the caller worked out, such as
+  `cli/v1.2.3`.
 - `validate-stacks.yml` runs a repository's CI from the stacks, components and
   hooks its `validate.yml` passes in: one job per stack, the pre-commit hooks,
   and a scan for findings the change adds. forge renders it from the same
@@ -98,6 +101,8 @@ The run stays green, and `gh release view` shows the previous release.
 | What version does this Go module, or tag-only repository, get next | `go-semantic-release.yml` | the caller's `.semrelrc`, when there is one |
 | Where are this release's binaries | `goreleaser: true` | `.goreleaser.yaml` in `directory` |
 | How do the binaries build while the tests run, and publish only once they pass | `stage: version`, `build`, then `publish` | the `version` and `artifact` outputs |
+| Where are the binaries of a tag with a prefix, such as `cli/v1.2.3` | `go-release-assets.yml` | the `tag` the caller's own version job worked out |
+| How does a release build start from the last release's compiled packages | `go-release-assets.yml`'s `cache-registry` | the release scope's Go build cache, which only `save-release-caches` writes |
 | How does a binary embed a web page built at release | `node-version-file: web/.nvmrc` | the before hooks in `.goreleaser.yaml` |
 | Why does `go install <module>@latest` install the last version | `prime-module-proxy: true` | `go.mod` at the repository root |
 | Why does a `fix:` on a 0.x project cut 1.0.0 | `allow-initial-development-versions: true` | the commits since the last release |
@@ -132,6 +137,9 @@ The called jobs run on the caller's runners, against the caller's checkout.
   Its section says which scope a push, a private pull and an OpenBao read each
   need. `delete-run-artifact.yml`'s calling job grants `actions: write`,
   which deleting an artifact takes, and nothing else.
+  `go-release-assets.yml`'s calling job grants `contents: write` and
+  `id-token: write`. Its `save-release-caches` job takes the second, and
+  GitHub checks that job's grant at startup even where it skips.
 
 - **The `concurrency` group**, at the top of the calling workflow. There it
   covers the publish job beside the release as well. `validate-stacks.yml` is
@@ -352,6 +360,80 @@ A failed gate throws away the build that ran beside it. The artifact lasts a
 day. After that, re-run all the jobs rather than the failed ones, so `build`
 keeps the files again. A caller that calls `delete-run-artifact.yml` once
 publish passes holds the artifact for minutes rather than that day.
+
+## `go-release-assets.yml` — a Go program built for each platform and published as the release of a tag the caller worked out
+
+A repository releasing more than one program versions each on a tag stream of
+its own, such as `cli/v1.2.3`, with a tool such as svu. go-semantic-release
+cuts only the root's `vX.Y.Z`. So the caller's version job works out the tag,
+and this call builds and publishes it:
+
+```yaml
+  cli-release:
+    needs: [validate, version]                 # the gate, and the job that worked out the tag
+    if: needs.version.outputs.tag != ''
+    uses: datapointchris/reusable-workflows/.github/workflows/go-release-assets.yml@v1
+    permissions:
+      contents: write                          # the release, and the tag publishing creates
+      id-token: write                          # save-release-caches', checked at startup even where it skips
+    with:
+      tag: ${{ needs.version.outputs.tag }}            # cli/v1.2.3, or v1.2.3
+      previous: ${{ needs.version.outputs.previous }}  # the notes list the commits since it
+      name: <program>
+      directory: cli                           # where go.mod is
+      version-variable: github.com/<owner>/<repo>/cli/internal/cli.version
+      runs-on: '["self-hosted","<label>"]'
+      cache-registry: <host:port>              # from a repository variable; left out on a GitHub-hosted runner
+
+  delete-release-artifact:
+    needs: cli-release
+    uses: datapointchris/reusable-workflows/.github/workflows/delete-run-artifact.yml@v1
+    permissions:
+      actions: write
+    with:
+      artifact: ${{ needs.cli-release.outputs.artifact }}
+      runs-on: '["self-hosted","<label>"]'
+```
+
+- **Each target builds one archive**, `<name>_<version>_<os>_<arch>.tar.gz`,
+  with the version's `v` dropped and every binary at its root. `checksums.txt`
+  lists each archive's sha256. A self-updater matches an asset to a machine by
+  the OS and arch between underscores, and finds the sums file by `checksum`
+  in its name.
+- **Each binary is built with CGO off and `-trimpath`.** The linker sets
+  `version-variable` to the tag's version, `v` included, then applies
+  `ldflags`.
+- **The release is created as a draft, takes every asset, and is published
+  last.** Publishing is when GitHub creates the tag, at the run's commit. So a
+  build or upload that fails leaves no tag, and the caller's next run cuts the
+  same version again.
+- **Re-running the publish job finishes a release.** An attempt that finds the
+  release published uploads only the assets it lacks. One that finds a draft an
+  earlier attempt left deletes it and starts over. Four attempts run, 15, 30
+  and 60 seconds apart.
+- **`publish` carries the release workflows' `tip` step.** A run the branch has
+  moved past releases its own commit. It leaves the release to the newer push
+  where a workflow file changed since, the commit is off the branch, or a newer
+  tag of the same stream holds the commit. The stream is the tag's part before
+  its version, so a `cli/v*` tag never supersedes a `v*` one.
+- **Latest goes to the newest tag of its stream, where `latest` is true.** A
+  repository whose updater reads one stream passes `latest: false` on the other
+  stream's call. A prerelease is never Latest.
+- **The notes list the commits since `previous` under `notes-paths`**, which
+  defaults to `directory`, with a link comparing the two tags. GitHub's
+  generated notes would list every stream's merged pull requests.
+- **The `artifact` output names one artifact holding every archive.** `publish`
+  merges each target's artifact into it. The caller deletes it with
+  `delete-run-artifact.yml`, whose job alone grants `actions: write`.
+- **`cache-registry` restores the release scope's Go build cache into each
+  build.** On `main`, `save-release-caches` builds every target into that cache
+  and saves it. It is the only job holding `id-token: write`, which the save's
+  login takes, and `publish` does not wait on it. Left empty, no job reads or
+  writes a cache. setup-go's own cache stays off either way, because an entry
+  another run wrote could reach the release.
+- **The caller's version job says where no version was due.** This call is
+  skipped then, so that job prints `release-outcome: nothing to release` from a
+  step of its own named `Say what the release did`.
 
 ## `validate-stacks.yml` — a repository's CI, run from the facts its `validate.yml` passes in
 
@@ -708,6 +790,7 @@ One job of a run prints it, and the step is skipped in every other job:
 | `go-semantic-release.yml`, whole | `semver` | `semver` | `semver` |
 | the same with `goreleaser: true` | `goreleaser`, once the binaries are up | `semver` | `semver` |
 | the same in stages | `semver` under `stage: publish` | `semver` under `stage: version` | `semver` under `stage: publish` |
+| `go-release-assets.yml` | `publish`, once every asset is up | the caller's version job | `publish` |
 
 A re-run of a commit that is already released names that release again. A run
 under `noop` or `dry` prints nothing, and neither does a failed job.
@@ -734,6 +817,11 @@ a job. Every one of its jobs runs on `main` as on a branch.
 `delete-run-artifact.yml` deletes what the staged build kept, once its last
 reader passes, then runs again with nothing left. A job after both reads the
 run's whole artifact listing, and fails where a copy is still there.
+On a branch, `go-release-assets.yml` builds `tests/fixtures/go` for two
+targets and publishes it on a scratch tag, which a job after it deletes. That
+job first downloads each asset, checks it against `checksums.txt`, and runs
+the Linux binary, which prints the tag's version. `delete-run-artifact.yml`
+then deletes the call's artifact, and a job fails where a copy remains.
 
 `image-build.yml` builds an image twice on each buildx driver, on GitHub-hosted
 runners. The first call pushes it and its cache to ghcr.io. The second, on a

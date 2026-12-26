@@ -24,13 +24,16 @@ jobs:
   # actions: write is for validate-stacks.yml's fixture, whose cancel jobs
   # cancel the run once a job fails, and for delete-run-artifact.yml's, which
   # deletes what staged-build kept. packages: write is for the image-build
-  # fixtures, which push to and prune their package on ghcr.io.
+  # fixtures, which push to and prune their package on ghcr.io. id-token:
+  # write is for go-release-assets.yml's save-release-caches job, which
+  # GitHub checks at startup though its fixture skips on main.
   fixtures:
     needs: validate
     uses: ./.github/workflows/fixtures.yml
     permissions:
       actions: write
       contents: write
+      id-token: write
       packages: write
 
   # When go-semantic-release.yml's semver job fails here, major-tag is skipped

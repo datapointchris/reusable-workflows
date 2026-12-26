@@ -112,6 +112,78 @@ jobs:
           GORELEASER_DIST: ${{ runner.temp }}/goreleaser-dist
         run: tests/finish-release-against-github.sh
 
+  # go-release-assets.yml builds tests/fixtures/go for two targets and
+  # publishes it on a scratch tag at this run's commit, which
+  # go-release-assets-check reads back and deletes with its release. It runs
+  # only on a branch, so main's release run writes nothing before it cuts a
+  # version. It waits for validate-stacks, whose cancel jobs would otherwise
+  # stop it between publishing and deleting. No cache-registry, because a
+  # GitHub-hosted runner reaches none.
+  go-release-assets:
+    needs: validate-stacks
+    if: github.ref != 'refs/heads/main'
+    uses: ./.github/workflows/go-release-assets.yml
+    permissions:
+      contents: write
+      id-token: write
+    with:
+      tag: go-release-assets-fixture/v0.${{ github.run_attempt }}.${{ github.run_id }}
+      name: fixture
+      directory: tests/fixtures/go
+      targets: '["linux/amd64", "darwin/arm64"]'
+      latest: false
+
+  go-release-assets-check:
+    needs: go-release-assets
+    if: ${{ !cancelled() && github.ref != 'refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the release holds both archives and checksums.txt, then delete it and its tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: go-release-assets-fixture/v0.${{ github.run_attempt }}.${{ github.run_id }}
+          RESULT: ${{ needs.go-release-assets.result }}
+        run: tests/go-release-assets-against-github.sh
+
+  go-release-assets-delete-artifact:
+    needs: [go-release-assets, go-release-assets-check]
+    uses: ./.github/workflows/delete-run-artifact.yml
+    permissions:
+      actions: write
+    with:
+      artifact: ${{ needs.go-release-assets.outputs.artifact }}
+
+  # Publish merged each target's artifact into one and deleted them, and the
+  # call above deleted that one. So the run's whole listing holds none.
+  go-release-assets-left-no-artifact:
+    needs: [go-release-assets, go-release-assets-delete-artifact]
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+    steps:
+      - name: Check the run holds none of go-release-assets.yml's artifacts
+        shell: bash
+        env:
+          ARTIFACT: ${{ needs.go-release-assets.outputs.artifact }}
+          DELETED: ${{ needs.go-release-assets-delete-artifact.outputs.deleted }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "$DELETED" != 1 ]; then
+            echo "::error::the deletion of '${ARTIFACT}' deleted '${DELETED}' copies, where 1 was expected"
+            exit 1
+          fi
+          left=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" |
+            jq -r --arg name "$ARTIFACT" '.artifacts[] | select(.name | startswith($name)) | .name')
+          if [ -n "$left" ]; then
+            echo "::error::the run still holds ${left//$'\n'/, }"
+            exit 1
+          fi
+          echo "the run holds none of ${ARTIFACT}'s artifacts"
+
   # delete-run-artifact.yml on what staged-build kept, once its last reader
   # passed. On a branch that reader is finish-against-github. On main that job
   # skips by its own if, and nothing reads the artifact.
