@@ -367,11 +367,14 @@ jobs:
   in its history that only that platform showed. A leg whose tests patch the
   platform runs the same code as Linux.
 - **`floor` in `go-versions` is the Go that `go.mod` gives**, its `toolchain`
-  line where it has one. `stable` is the newest release.
+  line where it has one. Any other entry goes to setup-go as its version, such
+  as `stable`, `oldstable` or `1.25`. setup-go fails a leg whose entry it
+  cannot resolve.
 - **The `core-modules` check installs the package alone at the first of
-  `python-versions`.** Each of `core-modules` must import, and each of
-  `extras-modules` must fail with `ImportError`. The suite cannot catch a stray
-  import of an extra, because the dev group installs every extra.
+  `python-versions`.** Each of `core-modules` must import. Each of
+  `extras-modules` must exist, and fail to import for want of a module outside
+  the package. The suite runs with `--all-extras`, so it cannot catch a core
+  module that imports an extra.
 - **It runs on GitHub-hosted runners only**, so it takes no `runs-on`. macOS
   and Windows have no self-hosted pool.
 - **A `stack` it does not run fails the run**, rather than skipping every job.

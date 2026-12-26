@@ -28,7 +28,8 @@ on:
       go-versions:
         description: >-
           go: the Go of each leg, as a JSON list. floor is the version go.mod
-          gives, and stable is the newest release.
+          gives. Any other entry goes to setup-go as its version, such as
+          stable, oldstable or 1.25, and one it cannot resolve fails the leg.
         type: string
         default: '["floor","stable"]'
       targets:
@@ -51,8 +52,9 @@ on:
         default: ''
       extras-modules:
         description: >-
-          python: modules that fail to import without an extra, separated by
-          spaces. Read only where core-modules is set.
+          python: modules of the package that fail to import without an
+          extra, separated by spaces. Each must exist, and fail for want of a
+          module outside the package. Read only where core-modules is set.
         type: string
         default: ''
 
@@ -92,11 +94,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # setup-go installs go.mod's toolchain line where it has one, and its go
-      # line where not. A literal version here falls behind when go.mod moves.
+      # With go-version empty, setup-go installs go.mod's toolchain line where
+      # it has one, and its go line where not. Every entry but floor goes to
+      # setup-go as written, so a version it cannot resolve fails the leg
+      # rather than running the floor under another name.
       - uses: actions/setup-go@v7
         with:
-          go-version: ${{ matrix.go == 'stable' && 'stable' || '' }}
+          go-version: ${{ matrix.go != 'floor' && matrix.go || '' }}
           go-version-file: ${{ inputs.directory }}/go.mod
 
       - run: go build ./...
@@ -158,8 +162,8 @@ jobs:
         run: uv run --python "$PYTHON" --all-extras pytest -q
 
   # An extra keeps a dependency off the consumers who do not want it. A stray
-  # import of it in a core module installs it for every consumer, and the
-  # suite still passes, because the dev group installs every extra.
+  # import of it in a core module installs it for every consumer. The suite
+  # runs with --all-extras, so it cannot catch that import.
   python-core-imports:
     if: inputs.stack == 'python' && inputs.core-modules != ''
     name: core modules import without the extras
@@ -181,11 +185,17 @@ jobs:
           EXTRAS_MODULES: ${{ inputs.extras-modules }}
         # The venv's own python, because `uv run` prefers a .venv in the
         # working directory over VIRTUAL_ENV, and one there holds every extra.
+        #
+        # An extras module counts only where it exists and its import fails
+        # on a module outside its package. A misspelled name, or the
+        # package's own broken import, would otherwise pass as "needs its
+        # extra".
         run: |
           uv venv --python "$FLOOR" "$RUNNER_TEMP/core"
           uv pip install --python "$RUNNER_TEMP/core" .
           "$RUNNER_TEMP/core/bin/python" - <<'EOF'
           import importlib
+          import importlib.util
           import os
 
           for name in os.environ['CORE_MODULES'].split():
@@ -193,10 +203,19 @@ jobs:
               print(f'{name} imports without the extras')
 
           for name in os.environ['EXTRAS_MODULES'].split():
+              package = name.split('.')[0]
+              try:
+                  found = importlib.util.find_spec(name) is not None
+              except ModuleNotFoundError:
+                  found = False
+              if not found:
+                  raise SystemExit(f'{name} is not a module of the installed package')
               try:
                   importlib.import_module(name)
-              except ImportError:
-                  print(f'{name} needs its extra, as it should')
+              except ImportError as error:
+                  if not error.name or error.name.split('.')[0] == package:
+                      raise
+                  print(f'{name} needs {error.name}, which only an extra installs')
               else:
                   raise SystemExit(f'{name} imported with no extra installed')
           EOF
@@ -237,15 +256,17 @@ jobs:
 
       # Each clone is checked against its commit, because a tag can move. The
       # helpers go where a suite's `load "$HOME/.local/lib/<helper>/load.bash"`
-      # finds them.
+      # finds them. The pins are spelled as `<name>_version="…"` lines, the
+      # shape a regeneration rewrites from the toolchain declaration.
       - name: Install bats and its helpers
-        env:
-          BATS_VERSION: 1.14.0
-          BATS_COMMIT: eb7f42f8d608ac693d7a4b67474f6714ea68cfc5
-          HELPERS: >-
-            bats-support:0.3.0:24a72e14349690bcbf7c151b9d2d1cdd32d36eb1
-            bats-assert:2.2.4:f1e9280eaae8f86cbe278a687e6ba755bc802c1a
         run: |
+          bats_version="1.14.0"
+          bats_commit="eb7f42f8d608ac693d7a4b67474f6714ea68cfc5"
+          bats_support_version="0.3.0"
+          bats_support_commit="24a72e14349690bcbf7c151b9d2d1cdd32d36eb1"
+          bats_assert_version="2.2.4"
+          bats_assert_commit="f1e9280eaae8f86cbe278a687e6ba755bc802c1a"
+
           clone_at() {
             git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v$2" "https://github.com/bats-core/$1.git" "$4"
             actual=$(git -C "$4" rev-parse HEAD)
@@ -255,13 +276,11 @@ jobs:
             fi
           }
 
-          clone_at bats-core "$BATS_VERSION" "$BATS_COMMIT" "$RUNNER_TEMP/bats"
+          clone_at bats-core "$bats_version" "$bats_commit" "$RUNNER_TEMP/bats"
           echo "$RUNNER_TEMP/bats/bin" >> "$GITHUB_PATH"
 
           mkdir -p "$HOME/.local/lib"
-          for helper in $HELPERS; do
-            IFS=: read -r name version commit <<< "$helper"
-            clone_at "$name" "$version" "$commit" "$HOME/.local/lib/$name"
-          done
+          clone_at bats-support "$bats_support_version" "$bats_support_commit" "$HOME/.local/lib/bats-support"
+          clone_at bats-assert "$bats_assert_version" "$bats_assert_commit" "$HOME/.local/lib/bats-assert"
 
       - run: bats tests/

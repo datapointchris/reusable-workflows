@@ -126,9 +126,10 @@ where its tool is pinned:
   dependencies resolve fresh from PyPI on each run.
 - twine by `--from twine==<version>` in `python-publish.yml`'s check step, and
   again in `cross-platform.yml`'s `python-build` job. The two move together.
-- bats, bats-support and bats-assert by the versions and commits in
-  `cross-platform.yml`'s "Install bats and its helpers" step. They match the
-  ones the generated `validate.yml` pins, and move when it does.
+- bats, bats-support and bats-assert by the `<name>_version` and
+  `<name>_commit` lines of `cross-platform.yml`'s "Install bats and its
+  helpers" step. A regeneration rewrites them from the toolchain declaration,
+  as it rewrites the same lines in the generated `validate.yml`.
 
 A pin moves only in a commit here. `fixtures.yml` runs both release workflows at
 their pins before any caller sees them. It does not run `python-publish.yml`.
