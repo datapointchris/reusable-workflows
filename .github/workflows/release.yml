@@ -21,12 +21,14 @@ jobs:
       actions: write
       contents: read
 
-  # packages: write is for the image-build fixtures, which push to and prune
-  # their package on ghcr.io.
+  # actions: write is for validate-stacks.yml's fixture, whose cancel jobs
+  # cancel the run once a job fails. packages: write is for the image-build
+  # fixtures, which push to and prune their package on ghcr.io.
   fixtures:
     needs: validate
     uses: ./.github/workflows/fixtures.yml
     permissions:
+      actions: write
       contents: write
       packages: write
 
