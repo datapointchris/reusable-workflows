@@ -1,0 +1,286 @@
+name: "Cross-platform: the test matrix per stack"
+
+# A library's suite on each operating system and language version its README
+# claims, beside its own validate.yml. Each stack runs only on GitHub-hosted
+# runners, because macOS and Windows have no self-hosted pool, and a public
+# caller's jobs never reach one.
+
+on:
+  workflow_call:
+    inputs:
+      stack:
+        description: >-
+          go, python or bash. An open string, so a stack added later needs no
+          change of type. Any other value fails the run.
+        type: string
+        required: true
+      directory:
+        description: The project's directory, where go.mod, pyproject.toml or tests/ sits.
+        type: string
+        default: .
+      os:
+        description: >-
+          The runners of the test matrix, as a JSON list of GitHub-hosted
+          labels. Each label beyond Linux is a leg the caller's history has
+          shown it needs.
+        type: string
+        default: '["ubuntu-26.04"]'
+      go-versions:
+        description: >-
+          go: the Go of each leg, as a JSON list. floor is the version go.mod
+          gives. Any other entry goes to setup-go as its version, such as
+          stable, oldstable or 1.25, and one it cannot resolve fails the leg.
+        type: string
+        default: '["floor","stable"]'
+      targets:
+        description: >-
+          go: the GOOS/GOARCH pairs to build and vet on Linux, separated by
+          spaces. Empty skips the cross-compile job.
+        type: string
+        default: ''
+      python-versions:
+        description: >-
+          python: the Python of each leg, as a JSON list. The first is the
+          floor, which the core-modules check also installs.
+        type: string
+        default: '["3.11","3.13"]'
+      core-modules:
+        description: >-
+          python: modules that import with the package installed and no
+          extras, separated by spaces. Empty skips the check.
+        type: string
+        default: ''
+      extras-modules:
+        description: >-
+          python: modules of the package that fail to import without an
+          extra, separated by spaces. Each must exist, and fail for want of a
+          module outside the package. Read only where core-modules is set.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  # Every job below runs on one stack's name, so an unknown name would skip
+  # them all and pass.
+  stack:
+    if: ${{ !contains(fromJSON('["go","python","bash"]'), inputs.stack) }}
+    name: refuse an unknown stack
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Refuse a stack this workflow does not run
+        env:
+          STACK: ${{ inputs.stack }}
+        run: |
+          echo "::error::stack '${STACK}' is not one of go, python or bash"
+          exit 1
+
+  go-test:
+    if: inputs.stack == 'go'
+    name: go test (${{ matrix.os }}, ${{ matrix.go }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+        go: ${{ fromJSON(inputs.go-versions) }}
+    runs-on: ${{ matrix.os }}
+    # Windows runners default to PowerShell, so each leg names bash to run its
+    # steps the same way everywhere.
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.directory }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # With go-version empty, setup-go installs go.mod's toolchain line where
+      # it has one, and its go line where not. Every entry but floor goes to
+      # setup-go as written, so a version it cannot resolve fails the leg
+      # rather than running the floor under another name.
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go != 'floor' && matrix.go || '' }}
+          go-version-file: ${{ inputs.directory }}/go.mod
+
+      - run: go build ./...
+
+      - run: go vet ./...
+
+      - run: go test -race ./...
+
+  go-cross-compile:
+    if: inputs.stack == 'go' && inputs.targets != ''
+    name: go build and vet for each target
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: ${{ inputs.directory }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ inputs.directory }}/go.mod
+
+      # A build-tag mistake for a platform no leg runs hides until someone
+      # installs there.
+      - name: Build and vet every target
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          for pair in $TARGETS; do
+            echo "==> $pair"
+            GOOS="${pair%%/*}" GOARCH="${pair##*/}" go build ./...
+            GOOS="${pair%%/*}" GOARCH="${pair##*/}" go vet ./...
+          done
+
+  python-test:
+    if: inputs.stack == 'python'
+    name: pytest (${{ matrix.os }}, ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+        python: ${{ fromJSON(inputs.python-versions) }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.directory }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.12.24"
+          enable-cache: true
+
+      - name: Run the suite
+        env:
+          PYTHON: ${{ matrix.python }}
+        run: uv run --python "$PYTHON" --all-extras pytest -q
+
+  # An extra keeps a dependency off the consumers who do not want it. A stray
+  # import of it in a core module installs it for every consumer. The suite
+  # runs with --all-extras, so it cannot catch that import.
+  python-core-imports:
+    if: inputs.stack == 'python' && inputs.core-modules != ''
+    name: core modules import without the extras
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: ${{ inputs.directory }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.12.24"
+
+      - name: Install the package alone at the floor, and import each module
+        env:
+          FLOOR: ${{ fromJSON(inputs.python-versions)[0] }}
+          CORE_MODULES: ${{ inputs.core-modules }}
+          EXTRAS_MODULES: ${{ inputs.extras-modules }}
+        # The venv's own python, because `uv run` prefers a .venv in the
+        # working directory over VIRTUAL_ENV, and one there holds every extra.
+        #
+        # An extras module counts only where it exists and its import fails
+        # on a module outside its package. A misspelled name, or the
+        # package's own broken import, would otherwise pass as "needs its
+        # extra".
+        run: |
+          uv venv --python "$FLOOR" "$RUNNER_TEMP/core"
+          uv pip install --python "$RUNNER_TEMP/core" .
+          "$RUNNER_TEMP/core/bin/python" - <<'EOF'
+          import importlib
+          import importlib.util
+          import os
+
+          for name in os.environ['CORE_MODULES'].split():
+              importlib.import_module(name)
+              print(f'{name} imports without the extras')
+
+          for name in os.environ['EXTRAS_MODULES'].split():
+              package = name.split('.')[0]
+              try:
+                  found = importlib.util.find_spec(name) is not None
+              except ModuleNotFoundError:
+                  found = False
+              if not found:
+                  raise SystemExit(f'{name} is not a module of the installed package')
+              try:
+                  importlib.import_module(name)
+              except ImportError as error:
+                  if not error.name or error.name.split('.')[0] == package:
+                      raise
+                  print(f'{name} needs {error.name}, which only an extra installs')
+              else:
+                  raise SystemExit(f'{name} imported with no extra installed')
+          EOF
+
+  # A package that cannot be built cannot be released, and a tag found broken
+  # is already permanent.
+  python-build:
+    if: inputs.stack == 'python'
+    name: uv build and twine check
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: ${{ inputs.directory }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.12.24"
+
+      - run: uv build
+
+      - run: uv tool run --from twine==7.0.0 twine check dist/*
+
+  bash-test:
+    if: inputs.stack == 'bash'
+    name: bats (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.directory }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Each clone is checked against its commit, because a tag can move. The
+      # helpers go where a suite's `load "$HOME/.local/lib/<helper>/load.bash"`
+      # finds them. The pins are spelled as `<name>_version="…"` lines, the
+      # shape a regeneration rewrites from the toolchain declaration.
+      - name: Install bats and its helpers
+        run: |
+          bats_version="1.14.0"
+          bats_commit="eb7f42f8d608ac693d7a4b67474f6714ea68cfc5"
+          bats_support_version="0.3.0"
+          bats_support_commit="24a72e14349690bcbf7c151b9d2d1cdd32d36eb1"
+          bats_assert_version="2.2.4"
+          bats_assert_commit="f1e9280eaae8f86cbe278a687e6ba755bc802c1a"
+
+          clone_at() {
+            git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v$2" "https://github.com/bats-core/$1.git" "$4"
+            actual=$(git -C "$4" rev-parse HEAD)
+            if [ "$actual" != "$3" ]; then
+              echo "::error::$1 v$2 is at commit $actual, and the pin names $3"
+              exit 1
+            fi
+          }
+
+          clone_at bats-core "$bats_version" "$bats_commit" "$RUNNER_TEMP/bats"
+          echo "$RUNNER_TEMP/bats/bin" >> "$GITHUB_PATH"
+
+          mkdir -p "$HOME/.local/lib"
+          clone_at bats-support "$bats_support_version" "$bats_support_commit" "$HOME/.local/lib/bats-support"
+          clone_at bats-assert "$bats_assert_version" "$bats_assert_commit" "$HOME/.local/lib/bats-assert"
+
+      - run: bats tests/

@@ -88,6 +88,34 @@ jobs:
           GORELEASER_DIST: ${{ runner.temp }}/goreleaser-dist
         run: tests/finish-release-against-github.sh
 
+  # Each stack of cross-platform.yml against a project of its own, and each
+  # runner kind at least once. macOS runs on the bash stack alone: a hosted
+  # macOS runner can queue long enough that a run is canceled, and this
+  # workflow gates every release here.
+  cross-platform-go:
+    uses: ./.github/workflows/cross-platform.yml
+    with:
+      stack: go
+      directory: tests/fixtures/cross-platform/go
+      os: '["ubuntu-26.04","windows-latest"]'
+      targets: linux/arm64 darwin/arm64 windows/amd64
+
+  cross-platform-python:
+    uses: ./.github/workflows/cross-platform.yml
+    with:
+      stack: python
+      directory: tests/fixtures/cross-platform/python
+      os: '["ubuntu-26.04","windows-latest"]'
+      core-modules: crossplatform_fixture
+      extras-modules: crossplatform_fixture.toml_output
+
+  cross-platform-bash:
+    uses: ./.github/workflows/cross-platform.yml
+    with:
+      stack: bash
+      directory: tests/fixtures/cross-platform/bash
+      os: '["ubuntu-26.04","macos-latest"]'
+
   # image-build.yml builds tests/fixtures/image twice on each buildx driver.
   # The publish call pushes the image and writes the registry cache. The
   # rebuild call, on a fresh runner, reads that cache with no github_token
