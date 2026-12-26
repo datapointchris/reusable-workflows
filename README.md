@@ -272,8 +272,8 @@ landing mid-run is never released without passing the caller's gate.
   named file gives. `.goreleaser.yaml`'s `before` hooks can then build a web
   page for the binary to embed. Left empty, the job sets up no Node.
 
-The runner must be Linux on `X64` or `ARM64`. semantic-release and its plugins
-are downloaded for that architecture.
+The runner must be Linux on `X64` or `ARM64`. semantic-release, its plugins and
+goreleaser are downloaded for that architecture.
 
 go-semantic-release's analyzer majors a release on the breaking-change marker
 anywhere in a commit message whose first line is a conventional commit header.
@@ -643,6 +643,10 @@ download_release_asset uv.tar.gz \
 - **The sha256 each step pins checks the download, wherever it came from.**
 - **Each step picks its asset by `RUNNER_ARCH`, `X64` or `ARM64`.** It fails
   on any other architecture, naming the tool.
+- **Go and Node come from `actions/setup-go` and `actions/setup-node`, which
+  read no mirror.** Each installs the version the caller's file names. Each
+  falls back to go.dev or nodejs.org when its github.com download fails, so an
+  outage there slows the job and does not fail it.
 
 `validate-stacks.yml`'s downloads take the same form, from forge's blocks.
 `fixtures.yml`'s `release-downloads` job runs every such step on an `X64` and

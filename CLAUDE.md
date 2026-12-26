@@ -31,12 +31,15 @@ README says what each one does and what a caller writes.
   where the run's unfiltered listing still holds a copy.
 - `fixtures.yml`'s `release-downloads` job runs
   `tests/release-downloads-through-mirror.sh` on an `X64` and an `ARM64`
-  hosted runner. It runs every step whose script names a github.com release
-  URL, in every workflow but `validate.yml`. `tests/release-mirror-stub.py`
-  stands in for the runner's `DOWNLOAD_MIRROR`, and a `curl` on PATH refuses
-  each github.com release URL. A step passes where the mirror served every
-  asset it fetched, as its architecture's build. So a new download step that
-  skips the mirror, or names one architecture, fails that job.
+  hosted runner. It runs every step whose `run` script names a github.com
+  release URL, in every workflow but `validate.yml`.
+  `tests/release-mirror-stub.py` stands in for the runner's `DOWNLOAD_MIRROR`,
+  and a `curl` on PATH refuses each github.com release URL. A step passes where
+  the mirror served every asset it fetched, as its architecture's build. So a
+  new `run` step that downloads past the mirror, or names one architecture,
+  fails that job. A `uses:` step is never run there, so an action that
+  downloads a pinned release itself, as goreleaser-action does, passes it
+  unseen. Each such tool is downloaded by a `run` step instead.
 - forge's tests cover `validate-stacks.yml`'s `already-passed` step against
   recorded API payloads, so this repository holds no bats suite for it.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
@@ -153,11 +156,13 @@ where its tool is pinned:
   step's `args`. The two move together. When they differ, the run fails,
   because the `semrel` step points `--plugin-resolver-endpoint` at a host that
   never resolves.
-- goreleaser by the `version:` on `go-semantic-release.yml`'s two
-  goreleaser-action steps, in the `goreleaser` and `build` jobs. The build job
-  holds only `contents: read`, so it cannot share the goreleaser job, and the
-  two steps move together. The `files` step lists the upload types of that
-  goreleaser release, so a goreleaser bump checks them again.
+- goreleaser by the `VERSION` of `go-semantic-release.yml`'s "Download
+  goreleaser" step, which checks each Linux build against its `SHA256_X64` or
+  `SHA256_ARM64`. The step sits in the `goreleaser` job under the anchor
+  `download-goreleaser`, and the `build` job runs it by that alias. The build
+  job holds only `contents: read`, so it cannot share the goreleaser job. The
+  `files` step lists the upload types of that goreleaser release, so a
+  goreleaser bump checks them again.
 - uv by the `uv_version` line of the "Download uv" step, which checks each
   Linux build against its `uv_sha256` or `uv_sha256_arm64`. Both Python
   workflows carry the same download step. forge sets `uv_version` in both, on

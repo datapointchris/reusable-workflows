@@ -9,7 +9,7 @@ on:
     inputs:
       runs-on:
         description: >-
-          A Linux x64 runner, as JSON: '"ubuntu-26.04"', or
+          A Linux runner on X64 or ARM64, as JSON: '"ubuntu-26.04"', or
           '["self-hosted","<label>"]' for a pool.
         type: string
         default: '"ubuntu-26.04"'
@@ -571,14 +571,56 @@ jobs:
         with:
           node-version-file: ${{ inputs.node-version-file }}
 
-      - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
-        with:
-          distribution: goreleaser
-          version: v2.17.0
-          workdir: ${{ inputs.directory }}
-          args: ${{ inputs.dry && 'release --snapshot --clean' || 'release --clean' }}
+      # goreleaser-action downloads from github.com alone, so this step
+      # downloads goreleaser itself, as the semver job downloads
+      # semantic-release. The build job runs the same step. It reads the
+      # runner's release mirror first where DOWNLOAD_MIRROR names one, and
+      # github.com where it names none or the mirror fails. The build is the
+      # runner's architecture's.
+      - &download-goreleaser
+        name: Download goreleaser
+        id: goreleaser-bin
+        env:
+          VERSION: v2.17.0
+          SHA256_X64: dde10e2d5a13cef969c0eec00c74f359c0ac306d702b1bd291ad9337b4e54c1d
+          SHA256_ARM64: 75f93fc0e25d10d8535ffd0e4abcf39d6784a2467ba453d479ae513729a9ebbf
+        run: |
+          download_release_asset() {
+            if [ -n "${DOWNLOAD_MIRROR:-}" ] &&
+              curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$DOWNLOAD_MIRROR/${2#https://}"; then
+              return
+            fi
+            curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$2"
+          }
+
+          case "$RUNNER_ARCH" in
+            X64) arch=x86_64 sha256=$SHA256_X64 ;;
+            ARM64) arch=arm64 sha256=$SHA256_ARM64 ;;
+            *)
+              echo "::error::no goreleaser build is pinned for runner architecture ${RUNNER_ARCH}"
+              exit 1
+              ;;
+          esac
+          archive="${RUNNER_TEMP}/goreleaser_Linux_${arch}.tar.gz"
+          download_release_asset "$archive" \
+            "https://github.com/goreleaser/goreleaser/releases/download/${VERSION}/goreleaser_Linux_${arch}.tar.gz"
+          echo "${sha256}  ${archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/goreleaser"
+          tar -xzf "$archive" -C "${RUNNER_TEMP}/goreleaser" goreleaser
+          echo "path=${RUNNER_TEMP}/goreleaser/goreleaser" >> "$GITHUB_OUTPUT"
+
+      - name: Release with goreleaser
+        working-directory: ${{ inputs.directory }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER: ${{ steps.goreleaser-bin.outputs.path }}
+          DRY: ${{ inputs.dry }}
+        run: |
+          if [ "$DRY" = true ]; then
+            "$GORELEASER" release --snapshot --clean
+          else
+            "$GORELEASER" release --clean
+          fi
 
       # The same step as semver's, which skips where this job runs.
       - name: Say what the release did
@@ -639,14 +681,15 @@ jobs:
             exit 1
           fi
 
-      - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
-        with:
-          distribution: goreleaser
-          version: v2.17.0
-          workdir: ${{ inputs.directory }}
-          args: release --clean --skip=publish
+      - *download-goreleaser
+
+      - name: Build with goreleaser
+        working-directory: ${{ inputs.directory }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER: ${{ steps.goreleaser-bin.outputs.path }}
+        run: |
+          "$GORELEASER" release --clean --skip=publish
 
       # These are the types goreleaser v2.17.0's release pipe uploads, from
       # artifact.ReleaseUploadableTypes, by the names artifacts.json gives
