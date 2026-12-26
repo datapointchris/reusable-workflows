@@ -1,7 +1,7 @@
 # reusable-workflows
 
-The release and docs jobs every repository needs, written once and called with
-`uses:`. These workflows ship:
+The release, validation, image and docs jobs every repository needs, written
+once and called with `uses:`. These workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -16,6 +16,16 @@ The release and docs jobs every repository needs, written once and called with
 - `docs-deploy.yml` builds a MkDocs site under a pinned uv and uploads it as
   the `site` artifact. On request it also pushes the site to the `gh-pages`
   branch.
+- `validate-stacks.yml` runs a repository's CI from the stacks, components and
+  hooks its `validate.yml` passes in: one job per stack, the pre-commit hooks,
+  and a scan for findings the change adds. forge renders it from the same
+  blocks it renders each repository's own `validate.yml` from.
+- `image-build.yml` builds a Docker image with buildx. A publishing call
+  pushes it and writes its layer cache to the registry. Any other call reads
+  that cache, and can hand the image to the caller's next job as an artifact.
+- `delete-run-artifact.yml` deletes an artifact from the caller's run once
+  the jobs that read it are done, so it lives minutes rather than its
+  retention.
 
 Copied into each repository, a workflow changes one repository at a time.
 Called by reference, as these are, one release here reaches every caller on its
@@ -103,6 +113,14 @@ The run stays green, and `gh release view` shows the previous release.
 | How does a docs site reach the docs hub | `docs-deploy.yml`, `deploy-target: artifact` | the `site` artifact in the caller's run |
 | How does a docs site reach GitHub Pages | `deploy-target: gh-pages` | `mkdocs.yml` in `directory`, on the default branch |
 | Why did a docs run push nothing to GitHub Pages | the gh-pages step's notice | the commit `gh-pages` last published |
+| Which checks does this repository's CI run | `validate-stacks.yml` | `stacks`, `components` and `hooks` from the caller's `validate.yml` |
+| Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the caller's passed runs on that tree, found by `caller-workflow-file` |
+| How does an image build on a runner that refuses a privileged container | `image-build.yml` on the `docker` driver | the runner's own Docker daemon |
+| Why does an image build on an empty runner take its layers from the cache | `image-build.yml`'s `cache-ref` | the cache the last push wrote |
+| How does the next job run an image that was not pushed | `image-build.yml`'s `upload-image`, then its `artifact` output | `image.tar` in that artifact |
+| How does a build read a password it needs, or push to a registry that takes one | `openbao-build-secrets`, `openbao-registry-password` | OpenBao, as the caller's role |
+| How does an artifact go once its last reader is done, rather than at its retention | `delete-run-artifact.yml`, needing every reader | the caller's run's artifacts under that name |
+| Why did a deletion pass and delete nothing | its notice, and `deleted` at 0 | the run's artifacts, which an earlier attempt deleted |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
 
@@ -116,15 +134,25 @@ The called jobs run on the caller's runners, against the caller's checkout.
   `docs-deploy.yml` asks for no scope itself. Under `deploy-target: gh-pages`
   it pushes a branch, so that calling job grants `contents: write`. Under
   `artifact` it only reads.
+  `validate-stacks.yml`'s calling job grants `contents: read` and
+  `actions: write`. Its cancel jobs cancel the run once a job fails, and
+  `already-passed` reads earlier runs.
+  `image-build.yml` asks for no scope, so its job holds what the call grants.
+  Its section says which scope a push, a private pull and an OpenBao read each
+  need. `delete-run-artifact.yml`'s calling job grants `actions: write`,
+  which deleting an artifact takes, and nothing else.
+
 - **The `concurrency` group**, at the top of the calling workflow. There it
-  covers the publish job beside the release as well.
+  covers the publish job beside the release as well. `validate-stacks.yml` is
+  the exception: it carries its own group, so its caller carries none.
 - **The gate.** `needs:` on the calling job is what keeps an untested commit
   from being released.
 - **The runner.** The `runs-on` input takes JSON, so a self-hosted pool is
   named by its labels: `runs-on: '["self-hosted","<label>"]'` under `with:`. A
   single label is a JSON string inside the YAML one, quotes included, the way
   the input's `default` writes it. That default is a GitHub-hosted Ubuntu
-  runner.
+  runner. `validate-stacks.yml` takes the same JSON in `runs-on`, with no
+  default.
 
 Caller-level `env` does not reach a called workflow. Everything a workflow
 takes from the caller arrives as an input.
@@ -331,7 +359,250 @@ stages, only the publish waits:
 
 A failed gate throws away the build that ran beside it. The artifact lasts a
 day. After that, re-run all the jobs rather than the failed ones, so `build`
-keeps the files again.
+keeps the files again. A caller that calls `delete-run-artifact.yml` once
+publish passes holds the artifact for minutes rather than that day.
+
+## `validate-stacks.yml` — a repository's CI, run from the facts its `validate.yml` passes in
+
+```yaml
+# .github/workflows/validate.yml
+name: CI
+# already-passed reads the sha a pull request's run tested from its title
+run-name: ${{ github.event_name == 'pull_request' && format('{0} (tests {1})', github.event.pull_request.title, github.sha) || '' }}
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_call:                     # a release calls it as its gate
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    uses: datapointchris/reusable-workflows/.github/workflows/validate-stacks.yml@v1
+    permissions:
+      actions: write                 # the cancel jobs; already-passed reads runs
+      contents: read
+    with:
+      stacks: '["go", "docker"]'
+      components: '{"go": [{"dir": "api"}, {"dir": "worker"}]}'
+      hooks: '["check-yaml", "gofumpt", "golangci-lint"]'
+      runs-on: '["ubuntu-26.04"]'
+```
+
+Each input is a string, because a called workflow takes no list. So every list
+arrives as JSON.
+
+- **`caller-workflow-file` names the caller's own file, `validate.yml` by
+  default.** The concurrency group and `already-passed` both find the caller's
+  runs by that name. A caller whose pull request runs are not these jobs, such
+  as this repository's fixtures, names its own file.
+- **The `run-name` records what a pull request's run tested.** That run checks
+  out the pull request merged into its base. `already-passed` reads that
+  merge's sha from the end of the run's title. Without it, a push to main runs
+  every job again.
+- **Each stack's job is a matrix over that stack's components.** A component's
+  job keeps the name a repository's own `validate.yml` gives it, such as
+  `Go tests and vulnerabilities in api`.
+- **docker runs no job.** In the hooks job, it installs Docker Compose for the
+  hooks that parse compose files.
+- **The hooks job runs every hook in one step**, each in a log group of its
+  own. A failed hook gets an annotation naming it. The tflint hooks run in a
+  second step, the only one with `GITHUB_TOKEN` in its environment. The
+  checkout still keeps the job's token in `.git/config` for every step.
+- **A component's own `runs-on` replaces the input for that component's
+  jobs.** `hooks-runs-on` names the labels for the jobs that start no
+  container: `already-passed`, the hooks job, `added-findings` and each cancel
+  job.
+- **A repository's custom jobs stay in its own `validate.yml`.** No input
+  carries them.
+- **Every Go build runs with `GOFLAGS=-trimpath`**, so a build cache restored
+  on another runner finds the same keys.
+
+## `image-build.yml` — an image built on the runner's own Docker daemon, its layers cached in the registry
+
+```yaml
+  image:
+    needs: validate
+    uses: datapointchris/reusable-workflows/.github/workflows/image-build.yml@v1
+    permissions:
+      contents: read
+      packages: write                          # the push to ghcr.io
+    with:
+      image: ghcr.io/<owner>/<name>            # no tag
+      tags: |
+        type=sha,format=short
+      runs-on: '["self-hosted","<label>"]'
+      push: ${{ github.ref == 'refs/heads/main' }}
+```
+
+| Input | Default | What it does |
+| --- | --- | --- |
+| `image` | required | The registry path the tags go on. |
+| `tags` | required | docker/metadata-action tag rules, one a line. No `latest` is added unless a rule names one. |
+| `runs-on` | required | The runner, as JSON. |
+| `push` | `false` | Push the image and write the cache. Where false, the build keeps no image unless `upload-image` is set. |
+| `upload-image` | `false` | Where `push` is false, upload the image as `image.tar`, an OCI tarball, into the `artifact` output's artifact. |
+| `ref` | the run's commit | The branch, tag or commit to check out and build. |
+| `context` | `.` | The build context, in the caller's checkout. |
+| `context-artifact` | none | An artifact of the caller's run, downloaded into the build context first. It keeps no file modes, so the Dockerfile sets an executable's mode. |
+| `file` | the context's `Dockerfile` | The Dockerfile, from the checkout's root. |
+| `target` | the last stage | The stage to build. |
+| `platforms` | `linux/amd64` | The platforms, separated by commas. |
+| `build-args` | none | One `NAME=value` a line. |
+| `labels` | the repository's | One `name=value` a line, each replacing the label metadata-action sets. |
+| `provenance` | build-push-action's | The provenance attestation, such as `mode=max` or `false`. |
+| `sbom` | `false` | Attach an SBOM attestation to the image. |
+| `driver` | by runner | `docker` or `docker-container`. Empty takes `docker` on a self-hosted runner and `docker-container` on a GitHub-hosted one. |
+| `cache-ref` | `<image>:buildcache` | Where the layer cache lives. |
+| `registry` | none | A registry, as `host:port`, that a push logs in to with a password from OpenBao. ghcr.io is always logged in to. A build that does not push reads a cache there only where the registry allows an anonymous pull. |
+| `registry-username` | none | The account that pushes to `registry`. |
+| `openbao-registry-password` | none | That account's password in OpenBao, as `<path>#<field>`. |
+| `openbao-role` | none | The OpenBao role that reads the password and the build secrets. |
+| `openbao-build-secrets` | `{}` | JSON from a build secret's id to `<path>#<field>`. Each value reaches the build as a secret file. |
+| `github-token-secret` | `false` | Hands the job's `GITHUB_TOKEN` to the build as the secret `github_token`. |
+
+The outputs are `digest`, the image's digest, and `artifact`, the artifact
+holding `image.tar` where `upload-image` is true.
+
+- **On a self-hosted runner, the image builds on buildx's `docker` driver.**
+  The `docker-container` driver starts BuildKit in a container of its own, and
+  sets `Privileged: true` on it, because BuildKit makes a container for every
+  `RUN`. A runner pod in a user namespace cannot start one, and fails on
+  mounting sysfs. The `docker` driver hands the build to the BuildKit inside
+  the runner's Docker daemon, so no second container starts.
+- **The `docker` driver exports a cache or a tarball only where the daemon
+  stores images in containerd.** `"features": {"containerd-snapshotter":
+  true}` in `daemon.json` turns that store on. A fresh Docker 29 install,
+  such as a GitHub-hosted runner's, has it on already. The daemon's own
+  registry settings then govern the build. A plain-HTTP registry has to be
+  listed there, under `insecure-registries` or in a `hosts.toml`.
+- **On a GitHub-hosted runner, the image builds on the `docker-container`
+  driver**, because the VM is the wall there.
+- **Every build reads the cache, and only a push writes it.** A build that
+  publishes nothing, such as a pull request's, cannot plant a layer that a
+  release then ships. The cache is written with `mode=max`, so a multi-stage
+  build caches every stage. A failed cache export leaves the image published
+  and the job green.
+- **A build that does not push reads the cache with no `registry` login.** It
+  reads a ghcr.io `cache-ref` through the job's ghcr.io login. A registry that
+  refuses an anonymous pull answers its read with a miss, and the build then
+  runs every step and stays green.
+- **A build that neither pushes nor sets `upload-image` keeps no image.** It
+  checks that the Dockerfile builds. Every private repository's artifacts share
+  one storage allowance, and past it GitHub refuses every upload on the
+  account. So the tarball is uploaded only on request, and no build record is
+  uploaded at all.
+- **The job declares no permissions, so it holds what the call grants.** A
+  call grants `contents: read`, and `packages: write` to push to ghcr.io or
+  `packages: read` to pull a private image from it. It adds `id-token: write`
+  wherever it reads from OpenBao.
+
+A call with `upload-image: true` and `push: false` hands its image to the
+next job, which runs on another runner and cannot see the build job's daemon:
+
+```yaml
+  smoke-test:
+    needs: image
+    runs-on: '["self-hosted","<label>"]'
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.image.outputs.artifact }}
+          path: ${{ runner.temp }}/image
+      - run: docker load -i "$RUNNER_TEMP/image/image.tar"   # loads under each tag the call resolved
+```
+
+The artifact lasts a day. Its zip stores the layers as they are, because they
+are compressed already.
+
+### A password reaches the build as a file, read from OpenBao in the build job
+
+```yaml
+    permissions:
+      contents: read
+      id-token: write                          # the OpenBao login
+    with:
+      registry: <host:port>
+      registry-username: <name>-push
+      openbao-registry-password: github/data/<repo>/registry#password
+      openbao-role: <repo>
+      openbao-build-secrets: '{"profile_password": "github/data/<repo>/profile#password"}'
+```
+
+The job logs in to OpenBao once, as `openbao-role`, at `auth/github-actions`,
+with the OIDC token GitHub mints for it under the audience `openbao`. OpenBao's
+address is `BAO_ADDR` in the runner's environment. `BAO_CACERT` names its CA
+where the system trust lacks it. One login reads every value, and the token is
+revoked once they are read. The login is `release/with-openbao-login`, read
+from this repository at the commit the workflow runs from.
+
+- **Each build secret is written to a file only the runner's user reads**,
+  and the build mounts it with `RUN --mount=type=secret,id=<id>`. A step that
+  runs whatever happened removes the files.
+- **The registry password is written into the job's Docker config**, which
+  buildx reads itself. `docker login` would ask the daemon, which refuses a
+  plain-HTTP registry it does not list as insecure. The same step removes the
+  login.
+- **Every value is masked in the log before anything could print it**, a
+  line at a time, so a multi-line value such as a key is masked whole. None
+  reaches a command's arguments.
+- **The role binds this workflow and the caller's own.** In the job's token,
+  `job_workflow_ref` names this workflow at the ref the caller pins, such as
+  `datapointchris/reusable-workflows/.github/workflows/image-build.yml@refs/tags/v1`.
+  `workflow_ref` names the caller's workflow, such as
+  `<owner>/<repo>/.github/workflows/release.yml@refs/heads/main`. A role bound
+  only to the caller's own workflow files refuses the login. Binding
+  `job_workflow_ref` alone lets any workflow that calls this one use the role.
+- **On the `docker` driver, the push goes through the runner's daemon.** So
+  the daemon lists a plain-HTTP `registry` under `insecure-registries`, or in
+  a `hosts.toml`, before the first call. Otherwise it refuses the push, and
+  the cache export with it.
+- **A runner that allows a privileged container can take
+  `driver: docker-container` instead.** That builder reads
+  `$BUILDX_CONFIG/buildkitd.default.toml`, where
+  `[registry."<host:port>"]` with `http = true` names a plain-HTTP registry.
+
+The registry login runs only where `push` is true. A pull request's call logs
+in to OpenBao only where it names build secrets, and a role bound to the
+default branch refuses that login. So a pull request's call names none.
+
+## `delete-run-artifact.yml` — an artifact deleted once its last reader is done, rather than kept for its retention
+
+An artifact a run hands from one job to the next is kept for its whole
+retention, and a private repository pays for that storage by the hour. A
+caller that releases many times a day holds many copies at once. This call
+deletes the run's copies once the jobs that read them pass:
+
+```yaml
+  delete-release-artifact:
+    needs: [build, publish]                    # every job that reads the artifact
+    uses: datapointchris/reusable-workflows/.github/workflows/delete-run-artifact.yml@v1
+    permissions:
+      actions: write                           # deleting an artifact takes it, and nothing else does
+    with:
+      artifact: ${{ needs.build.outputs.artifact }}
+      runs-on: '["self-hosted","<label>"]'     # a pool, as JSON; a GitHub-hosted Ubuntu runner by default
+```
+
+- **It deletes every copy under that name, from every attempt of the run.** An
+  artifact belongs to the run rather than the attempt, so the run's listing
+  holds the copies earlier attempts uploaded. The log names each copy's id,
+  size and upload time.
+- **A run holding no copy passes with a notice, and `deleted` at 0.** So
+  re-running the job finishes a deletion that stopped partway. A copy that
+  answers 404 to its delete was gone already, and counts for nothing.
+- **`needs:` names every reader.** A failed reader skips the deletion, so
+  re-running the failed jobs still downloads the artifact. A reader skipped by
+  its own `if` skips the deletion too, unless the deletion's `if` allows for
+  it.
+- **It is a file of its own because of GitHub's startup check.** GitHub
+  refuses a run where any job of a called workflow asks more than its caller
+  grants, a job its inputs skip included. The release workflows' callers grant
+  `contents: write` alone, so a deletion job inside one would fail all of them.
+- **An empty `artifact` fails the job.** An output wired from the wrong job
+  arrives empty, and the call would otherwise delete nothing and pass.
 
 ## A release retries a GitHub 5xx inside the run before it fails
 
@@ -526,12 +797,26 @@ is cut. The Python workflow computes a release without writing one. The Go
 workflow builds a goreleaser snapshot. On a branch, both finish steps also
 create a release on GitHub itself, on scratch tags the run deletes.
 `python-publish.yml`'s build and upload steps run in the bats suite, against a
-local pypiserver that already holds part of the release. `docs-deploy.yml`
-builds the site under `tests/fixtures/docs`, and a job after it checks that the
-`site` artifact holds the page's `index.html`.
+local pypiserver that already holds part of the release. `validate-stacks.yml`
+runs against `tests/fixtures/validate-stacks`, one project for each stack with
+a job. Every one of its jobs runs on `main` as on a branch.
+`delete-run-artifact.yml` deletes what the staged build kept, once its last
+reader passes, then runs again with nothing left. A job after both reads the
+run's whole artifact listing, and fails where a copy is still there.
+`docs-deploy.yml` builds the site under `tests/fixtures/docs`, and a job after it
+checks that the `site` artifact holds the page's `index.html`.
+
+`image-build.yml` builds an image twice on each buildx driver, on GitHub-hosted
+runners. The first call pushes it and its cache to ghcr.io. The second, on a
+fresh runner, reads that cache without a secret that every `RUN` needs, so it
+passes only where each step came from the cache. A third call names `ref` and
+takes `suffix.txt` from a `context-artifact`. A following job loads each
+artifact and runs each image. The bats suite runs the step that
+reads OpenBao through the login script, against a stand-in.
 
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,
-uv, twine, and python-semantic-release by its version on PyPI. semantic-release
+uv, twine, python-semantic-release by its version on PyPI, and the BuildKit
+image the `docker-container` driver starts. semantic-release
 and each of its plugins are downloaded from their GitHub releases and checked
 against a sha256 in the workflow. So semantic-release never asks its plugin
 registry for a plugin. That registry serves both the plugin and its checksum.
