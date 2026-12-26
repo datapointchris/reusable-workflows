@@ -176,8 +176,8 @@ sets always wins over the workflow's default.
 The step that reads the table and python-semantic-release both run under a
 pinned uv. uv downloads Python 3.11 or later when the runner has none, so a
 self-hosted runner needs no Python. It needs no Docker either. uv is pinned for
-Linux on x86_64 and aarch64. Any other architecture fails the run with `no uv
-build is pinned`.
+Linux on `X64` and `ARM64`, as `runner.arch` names them. Any other architecture
+fails the run with `no uv build is pinned`.
 
 ## `python-publish.yml` — the release uploaded to an index that takes a password, finishable by a re-run
 
@@ -272,8 +272,8 @@ landing mid-run is never released without passing the caller's gate.
   named file gives. `.goreleaser.yaml`'s `before` hooks can then build a web
   page for the binary to embed. Left empty, the job sets up no Node.
 
-The runner must be Linux x64. The semantic-release binary is downloaded for
-linux/amd64.
+The runner must be Linux on `X64` or `ARM64`. semantic-release and its plugins
+are downloaded for that architecture.
 
 go-semantic-release's analyzer majors a release on the breaking-change marker
 anywhere in a commit message whose first line is a conventional commit header.
@@ -616,6 +616,38 @@ fails the run at once.
 Both workflows' own reads and writes to GitHub retry a 5xx too. When GitHub
 keeps failing past those retries, the run fails. Re-running it then finishes
 the release.
+
+## A pinned release asset downloads through the runner's mirror first, for the runner's architecture
+
+github.com's release downloads have answered 504 for hours at a time, which
+outlasts any retry. So every step that downloads a pinned tool reads it
+through a mirror where the runner names one in `DOWNLOAD_MIRROR`:
+
+```bash
+download_release_asset() {
+  if [ -n "${DOWNLOAD_MIRROR:-}" ] &&
+    curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$DOWNLOAD_MIRROR/${2#https://}"; then
+    return
+  fi
+  curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$2"
+}
+download_release_asset uv.tar.gz \
+  "https://github.com/astral-sh/uv/releases/download/0.12.24/uv-x86_64-unknown-linux-gnu.tar.gz"
+```
+
+- **The mirror serves each asset under its github.com path**, as
+  `$DOWNLOAD_MIRROR/github.com/<owner>/<repo>/releases/download/<tag>/<file>`.
+  A pull-through cache in front of github.com fits that.
+- **A runner with no `DOWNLOAD_MIRROR`, as GitHub's hosted runners have,
+  reads github.com alone.** So does any download whose mirror fetch fails.
+- **The sha256 each step pins checks the download, wherever it came from.**
+- **Each step picks its asset by `RUNNER_ARCH`, `X64` or `ARM64`.** It fails
+  on any other architecture, naming the tool.
+
+`validate-stacks.yml`'s downloads take the same form, from forge's blocks.
+`fixtures.yml`'s `release-downloads` job runs every such step on an `X64` and
+an `ARM64` runner. It refuses each github.com release URL and serves the
+assets from a stand-in mirror.
 
 ## A failed release is finished by re-running it
 

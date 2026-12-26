@@ -66,22 +66,29 @@ jobs:
       - name: Download uv
         id: uv
         env:
-          VERSION: 0.12.18
-          SHA256_X86_64: 89eadd7c76fc063887959510d5ba0ab1264dfd5f1143b925ddb73021a40acf16
-          SHA256_AARCH64: afb6291f3f0a6b4521fc67b947822506c41dde5b60d2189dd8f3695b2ac8c9e7
+          VERSION: 0.12.24
+          SHA256_X64: b4dfaef47d491a7296981f8374a4595f55dbf84e8937c8ecd2983574d8bb3da6
+          SHA256_ARM64: 5231be65f496304623895dacdbf1de8504fec90303684bdf05805aa34414dd21
         run: |
-          arch=$(uname -m)
-          case "$arch" in
-            x86_64) sha256=$SHA256_X86_64 ;;
-            aarch64) sha256=$SHA256_AARCH64 ;;
+          download_release_asset() {
+            if [ -n "${DOWNLOAD_MIRROR:-}" ] &&
+              curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$DOWNLOAD_MIRROR/${2#https://}"; then
+              return
+            fi
+            curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$2"
+          }
+
+          case "$RUNNER_ARCH" in
+            X64) arch=x86_64 sha256=$SHA256_X64 ;;
+            ARM64) arch=aarch64 sha256=$SHA256_ARM64 ;;
             *)
-              echo "::error::no uv build is pinned for ${arch}"
+              echo "::error::no uv build is pinned for runner architecture ${RUNNER_ARCH}"
               exit 1
               ;;
           esac
           name="uv-${arch}-unknown-linux-gnu"
           archive="${RUNNER_TEMP}/${name}.tar.gz"
-          curl -fsSL --retry 5 --retry-delay 20 -o "$archive" \
+          download_release_asset "$archive" \
             "https://github.com/astral-sh/uv/releases/download/${VERSION}/${name}.tar.gz"
           echo "${sha256}  ${archive}" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"

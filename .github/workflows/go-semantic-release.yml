@@ -131,31 +131,55 @@ jobs:
       # a sha256 kept here, as semantic-release itself is. semantic-release
       # reads .semrel/<os>_<arch>/<type>-<name>/<version>/ before it asks the
       # registry, and runs the executable file it finds there.
+      #
+      # Each download is the runner's architecture's build. It reads the
+      # runner's release mirror first where DOWNLOAD_MIRROR names one, and
+      # github.com where it names none or the mirror fails.
       - name: Download semantic-release and its plugins
         id: semrel-bin
         env:
           VERSION: v2.31.0
-          SHA256: b8f518b1aeb1d1742f4e6e91a179b707cea4309a64fe3854f465bf724f04f6d3
-          # <directory semantic-release reads> <release repository> <version> <sha256>
+          SHA256_X64: b8f518b1aeb1d1742f4e6e91a179b707cea4309a64fe3854f465bf724f04f6d3
+          SHA256_ARM64: 74fb627a2ec43a97986bcae43830b146c24c711b15e5db7cc2f89e205548045c
+          # <directory semantic-release reads> <release repository> <version> <linux_amd64 sha256> <linux_arm64 sha256>
           PLUGINS: |
-            provider-github             provider-github             1.19.0 71bdcfdc169f3d9d9b8ea4f8b7f077dfa6725775073f2b9df6dc71f28c338509
-            commit-analyzer-default     commit-analyzer-cz          1.15.0 992632c67f20338ff76dc81d7672f5eca51b8df3b690e5d0eb35ea4cf0a2de61
-            condition-github            condition-github            1.11.0 768ea08b520e2dee2f082b3f92d3c3c81a31bd586822a6dabd74d1dc8db0873d
-            changelog-generator-default changelog-generator-default 1.15.0 166ba31b826f5e60d1b53a1190b2340e989295f35a28c45d668be1679b9b18ff
+            provider-github             provider-github             1.19.0 71bdcfdc169f3d9d9b8ea4f8b7f077dfa6725775073f2b9df6dc71f28c338509 c1eeea781b965e0e4036fb030b77516ff3af864cc70f2d12e5d499f9471ed3e0
+            commit-analyzer-default     commit-analyzer-cz          1.15.0 992632c67f20338ff76dc81d7672f5eca51b8df3b690e5d0eb35ea4cf0a2de61 6f6ae6c1ed0b1374edf614a1220f50fe1ec34d2a1c073d1f948b23969edb17db
+            condition-github            condition-github            1.11.0 768ea08b520e2dee2f082b3f92d3c3c81a31bd586822a6dabd74d1dc8db0873d 24dcdc5302cd8e20a3af7c4c8de0ead6dc26b3f650dfd857c677abf70914bced
+            changelog-generator-default changelog-generator-default 1.15.0 166ba31b826f5e60d1b53a1190b2340e989295f35a28c45d668be1679b9b18ff 990c79b54b0c609dfb343d29c1f6ed02b667cdd5f7657d83604635792e7efc75
         run: |
+          download_release_asset() {
+            if [ -n "${DOWNLOAD_MIRROR:-}" ] &&
+              curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$DOWNLOAD_MIRROR/${2#https://}"; then
+              return
+            fi
+            curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$2"
+          }
+
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64 sha256=$SHA256_X64 ;;
+            ARM64) arch=arm64 sha256=$SHA256_ARM64 ;;
+            *)
+              echo "::error::no semantic-release build is pinned for runner architecture ${RUNNER_ARCH}"
+              exit 1
+              ;;
+          esac
+
           bin="${RUNNER_TEMP}/semantic-release"
-          curl -fsSL --retry 5 --retry-delay 20 -o "$bin" \
-            "https://github.com/go-semantic-release/semantic-release/releases/download/${VERSION}/semantic-release_${VERSION}_linux_amd64"
-          echo "${SHA256}  ${bin}" | sha256sum -c -
+          download_release_asset "$bin" \
+            "https://github.com/go-semantic-release/semantic-release/releases/download/${VERSION}/semantic-release_${VERSION}_linux_${arch}"
+          echo "${sha256}  ${bin}" | sha256sum -c -
           chmod +x "$bin"
           echo "path=${bin}" >> "$GITHUB_OUTPUT"
 
-          while read -r dir repo version sha256; do
+          while read -r dir repo version sha256_amd64 sha256_arm64; do
             [ -n "$dir" ] || continue
-            asset="${repo}_v${version}_linux_amd64"
-            plugin=".semrel/linux_amd64/${dir}/${version}/${asset}"
+            sha256=$sha256_amd64
+            [ "$arch" = amd64 ] || sha256=$sha256_arm64
+            asset="${repo}_v${version}_linux_${arch}"
+            plugin=".semrel/linux_${arch}/${dir}/${version}/${asset}"
             mkdir -p "${plugin%/*}"
-            curl -fsSL --retry 5 --retry-delay 20 -o "$plugin" \
+            download_release_asset "$plugin" \
               "https://github.com/go-semantic-release/${repo}/releases/download/v${version}/${asset}"
             echo "${sha256}  ${plugin}" | sha256sum -c -
             chmod +x "$plugin"

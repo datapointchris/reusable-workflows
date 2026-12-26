@@ -29,6 +29,14 @@ README says what each one does and what a caller writes.
   it skips, `delete-run-artifact.yml` deletes `staged-build`'s artifact and
   runs again with nothing left. `delete-run-artifact-left-no-copy` then fails
   where the run's unfiltered listing still holds a copy.
+- `fixtures.yml`'s `release-downloads` job runs
+  `tests/release-downloads-through-mirror.sh` on an `X64` and an `ARM64`
+  hosted runner. It runs every step whose script names a github.com release
+  URL, in every workflow but `validate.yml`. `tests/release-mirror-stub.py`
+  stands in for the runner's `DOWNLOAD_MIRROR`, and a `curl` on PATH refuses
+  each github.com release URL. A step passes where the mirror served every
+  asset it fetched, as its architecture's build. So a new download step that
+  skips the mirror, or names one architecture, fails that job.
 - forge's tests cover `validate-stacks.yml`'s `already-passed` step against
   recorded API payloads, so this repository holds no bats suite for it.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
@@ -138,9 +146,10 @@ actions would otherwise fetch are pinned in the workflows. Each bullet says
 where its tool is pinned:
 
 - semantic-release by the `VERSION` of `go-semantic-release.yml`'s `semrel-bin`
-  step. That step downloads it by URL and checks it against the `SHA256` beside
-  it. Its four plugins are pinned by the `PLUGINS` rows of the same step, each
-  with its version and sha256, and again by `name@version` in the `semrel`
+  step. That step downloads it by URL and checks it against the `SHA256_X64`
+  or `SHA256_ARM64` beside it. Its four plugins are pinned by the `PLUGINS`
+  rows of the same step, each with its version and a sha256 for each
+  architecture, and again by `name@version` in the `semrel`
   step's `args`. The two move together. When they differ, the run fails,
   because the `semrel` step points `--plugin-resolver-endpoint` at a host that
   never resolves.
@@ -151,7 +160,8 @@ where its tool is pinned:
   goreleaser release, so a goreleaser bump checks them again.
 - uv by the `VERSION` of the "Download uv" step, which checks each Linux
   build against its sha256. Both Python workflows carry the same download
-  step, and the two move together.
+  step, and the two move together. The fleet library's `pinned-versions.json`
+  declares the uv release, and both steps take it.
 - python-semantic-release by `--from python-semantic-release==<version>` on
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.

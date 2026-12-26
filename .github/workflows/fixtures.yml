@@ -84,6 +84,24 @@ jobs:
       runs-on: '["ubuntu-26.04"]'
       caller-workflow-file: fixtures.yml
 
+  # Every step in these workflows that downloads a release asset, run on each
+  # runner architecture. A stand-in serves as the runner's mirror, and a curl on
+  # PATH refuses each github.com release URL. So a step passes only where the
+  # mirror served each asset it fetched, as its architecture's build.
+  # tests/release-downloads-through-mirror.sh says what each step must show.
+  release-downloads:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run each release download through a stand-in mirror
+        run: tests/release-downloads-through-mirror.sh
+
   # noop and dry skip both finish steps. The bats suite answers their requests
   # from a stub that accepts any body. This job sends them to GitHub itself, on
   # scratch tags it deletes on exit, and uploads what staged-build kept to the
