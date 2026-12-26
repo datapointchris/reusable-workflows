@@ -6,17 +6,19 @@ README says what each one does and what a caller writes.
 
 ## Layout
 
-- `.github/workflows/python-semantic-release.yml`, `python-publish.yml` and
-  `go-semantic-release.yml` are the product. Each carries its inputs and
-  outputs under `on.workflow_call`.
+- `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
+  `go-semantic-release.yml` and `image-build.yml` are the product. Each
+  carries its inputs and outputs under `on.workflow_call`.
 - `.github/workflows/fixtures.yml` runs both release workflows against
   `tests/fixtures/`, and the Go one's `stage: build`. On a branch it also runs
   both `finish` steps and the staged `upload` step against GitHub itself,
   through `tests/finish-release-against-github.sh`, on scratch tags it deletes.
+  It builds `tests/fixtures/image` through `image-build.yml` twice on each
+  buildx driver, pushing to a fixture package on ghcr.io, which it prunes.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
   step id. They run against scratch repositories, a bare repository standing
-  in for `origin`, `tests/github-api-stub.py`, and a local pypiserver at the
-  version the private index runs.
+  in for `origin`, `tests/github-api-stub.py`, `tests/openbao-stub.py`, and a
+  local pypiserver at the version the private index runs.
 - `.github/workflows/release.yml` releases this repository. It calls
   `fixtures.yml`, then cuts a version through `go-semantic-release.yml` and
   moves the major tag.
@@ -36,7 +38,9 @@ on their next run.
   nothing.
 - **A job's `permissions` can only narrow what the caller grants.** Asking for
   a scope the callers do not grant fails every caller's run before a job
-  starts. The README tells callers to grant `contents: write` and nothing else.
+  starts. The README tells a release's callers to grant `contents: write` and
+  nothing else. `image-build.yml` asks for no scope, so its job holds what the
+  call grants, and a scope added to it would fail every call that lacks it.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
 - **Caller-level `env` does not reach a called workflow.** Anything a workflow
@@ -66,6 +70,8 @@ A new step that pushes, tags or creates a release takes the same condition.
 Under `stage: publish`, the upload reads the `released` step's version, and
 `released` skips where `tip` sets `superseded`. `stage: version` and
 `stage: build` write nothing to the remote, so neither runs `tip`.
+`image-build.yml` pushes an image and writes no tag or release, so it runs no
+`tip` either.
 
 A re-run finishing its own tag is not superseded. The step works that out from
 where the tags sit, never from `GITHUB_RUN_ATTEMPT`. A re-run after a failed
@@ -120,6 +126,9 @@ where its tool is pinned:
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.
 - twine by `--from twine==<version>` in `python-publish.yml`'s check step.
+- BuildKit, for the `docker-container` driver, by the `image=` reference in
+  `image-build.yml`'s setup-buildx-action `driver-opts`, by version and
+  digest. The `docker` driver runs the BuildKit inside the runner's daemon.
 
 A pin moves only in a commit here. `fixtures.yml` runs both release workflows at
 their pins before any caller sees them. It does not run `python-publish.yml`.
@@ -148,6 +157,13 @@ The workflows run only on GitHub. `fixtures.yml` runs on every push to a branch
 other than `main`, and `release.yml` runs it again on `main` before cutting a
 version. A pull request also runs `validate.yml`, whose jactionlint checks each
 local `uses:` call against the called workflow's inputs.
+
+`image-build.yml`'s fixtures run on GitHub-hosted runners alone, because a
+public repository never reaches a self-hosted one. So nothing here runs the
+`docker` driver inside a user-namespaced runner pod, and a private caller's
+first run is where that shows. Each `RUN` in `tests/fixtures/image/Dockerfile`
+needs a secret that the rebuild call withholds, so the build itself fails
+where a step missed the cache.
 
 Their tools run locally against the fixtures:
 

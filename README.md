@@ -1,7 +1,7 @@
 # reusable-workflows
 
-The release job every repository needs, written once and called with `uses:`.
-Three workflows ship:
+The release and image jobs every repository needs, written once and called
+with `uses:`. Four workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -13,6 +13,9 @@ Three workflows ship:
   only a tag calls it too. On request it builds Go binaries and primes the Go
   module proxy. Called in stages, it builds them beside the caller's gate and
   publishes only once the gate passes.
+- `image-build.yml` builds a Docker image with buildx. A publishing call
+  pushes it and writes its layer cache to the registry. Any other call reads
+  that cache, and hands the image to the caller's next job as an artifact.
 
 Copied into each repository, a workflow changes one repository at a time.
 Called by reference, as these are, one release here reaches every caller on its
@@ -97,6 +100,10 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a Go release pass after a GitHub 5xx in its log | the `semrel` step's four attempts | the tags on `origin` before each retry |
 | Why did a Python release pass after a GitHub 5xx in its log | the `release` step's three retries | the tag the failed attempt made in the checkout |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
+| How does an image build on a runner that refuses a privileged container | `image-build.yml` on the `docker` driver | the runner's own Docker daemon |
+| Why does an image build on an empty runner take its layers from the cache | `image-build.yml`'s `cache-ref` | the cache the last push wrote |
+| How does the next job run an image that was not pushed | `image-build.yml`'s `artifact` output | `image.tar` in that artifact |
+| How does a build read a password it needs, or push to a registry that takes one | `openbao-build-secrets`, `openbao-registry-password` | OpenBao, as the caller's role |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
 
@@ -107,6 +114,8 @@ The called jobs run on the caller's runners, against the caller's checkout.
   or tag. Grant that scope and nothing else. A job asking for a scope the
   caller does not grant fails before it starts. `python-publish.yml` only reads
   the repository, so its calling job grants nothing beyond `contents: read`.
+  `image-build.yml` asks for no scope, so its job holds what the call grants,
+  and its section says which scope each input uses.
 - **The `concurrency` group**, at the top of the calling workflow. There it
   covers the publish job beside the release as well.
 - **The gate.** `needs:` on the calling job is what keeps an untested commit
@@ -324,6 +333,125 @@ A failed gate throws away the build that ran beside it. The artifact lasts a
 day. After that, re-run all the jobs rather than the failed ones, so `build`
 keeps the files again.
 
+## `image-build.yml` — an image built on the runner's own Docker daemon, its layers cached in the registry
+
+```yaml
+  image:
+    needs: validate
+    uses: datapointchris/reusable-workflows/.github/workflows/image-build.yml@v1
+    permissions:
+      contents: read
+      packages: write                          # the push to ghcr.io
+    with:
+      image: ghcr.io/<owner>/<name>            # no tag
+      tags: |
+        type=sha,format=short
+      runs-on: '["self-hosted","<label>"]'
+      push: ${{ github.ref == 'refs/heads/main' }}
+```
+
+| Input | Default | What it does |
+| --- | --- | --- |
+| `image` | required | The registry path the tags go on. |
+| `tags` | required | docker/metadata-action tag rules, one a line. No `latest` is added unless a rule names one. |
+| `runs-on` | required | The runner, as JSON. |
+| `push` | `false` | Push the image and write the cache. Where false, the image goes into the `artifact` output's artifact. |
+| `context` | `.` | The build context, in the caller's checkout. |
+| `file` | the context's `Dockerfile` | The Dockerfile, from the checkout's root. |
+| `target` | the last stage | The stage to build. |
+| `platforms` | `linux/amd64` | The platforms, separated by commas. |
+| `build-args` | none | One `NAME=value` a line. |
+| `labels` | the repository's | One `name=value` a line, each replacing the label metadata-action sets. |
+| `driver` | by runner | `docker` or `docker-container`. Empty takes `docker` on a self-hosted runner and `docker-container` on a GitHub-hosted one. |
+| `cache-ref` | `<image>:buildcache` | Where the layer cache lives. |
+| `registry` | none | A registry, as `host:port`, that a push logs in to with a password from OpenBao. ghcr.io is always logged in to. |
+| `registry-username` | none | The account that pushes to `registry`. |
+| `openbao-registry-password` | none | That account's password in OpenBao, as `<path>#<field>`. |
+| `openbao-role` | none | The OpenBao role that reads the password and the build secrets. |
+| `openbao-build-secrets` | `{}` | JSON from a build secret's id to `<path>#<field>`. Each value reaches the build as a secret file. |
+| `github-token-secret` | `false` | Hands the job's `GITHUB_TOKEN` to the build as the secret `github_token`. |
+
+The outputs are `digest`, the image's digest, and `artifact`, the artifact
+holding `image.tar` where `push` is false.
+
+- **On a self-hosted runner, the image builds on buildx's `docker` driver.**
+  The `docker-container` driver starts BuildKit in a container of its own, and
+  sets `Privileged: true` on it, because BuildKit makes a container for every
+  `RUN`. A runner pod in a user namespace cannot start one, and fails on
+  mounting sysfs. The `docker` driver hands the build to the BuildKit inside
+  the runner's Docker daemon, so no second container starts.
+- **The `docker` driver exports a cache or a tarball only where the daemon
+  stores images in containerd.** `"features": {"containerd-snapshotter":
+  true}` in `daemon.json` turns that store on. A fresh Docker 29 install,
+  such as a GitHub-hosted runner's, has it on already. The daemon's own
+  registry settings then govern the build. A plain-HTTP registry has to be
+  listed there, under `insecure-registries` or in a `hosts.toml`.
+- **On a GitHub-hosted runner, the image builds on the `docker-container`
+  driver**, because the VM is the wall there.
+- **Every build reads the cache, and only a push writes it.** A build that
+  publishes nothing, such as a pull request's, cannot plant a layer that a
+  release then ships. The cache is written with `mode=max`, so a multi-stage
+  build caches every stage. A failed cache export leaves the image published
+  and the job green.
+- **The job declares no permissions, so it holds what the call grants.** A
+  call grants `contents: read`, and `packages: write` to push to ghcr.io or
+  `packages: read` to pull a private image from it. It adds `id-token: write`
+  wherever it reads from OpenBao.
+
+A call with `push: false` hands its image to the next job, which runs on
+another runner and cannot see the build job's daemon:
+
+```yaml
+  smoke-test:
+    needs: image
+    runs-on: '["self-hosted","<label>"]'
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.image.outputs.artifact }}
+          path: ${{ runner.temp }}/image
+      - run: docker load -i "$RUNNER_TEMP/image/image.tar"   # loads under each tag the call resolved
+```
+
+The artifact lasts a day. Its zip stores the layers as they are, because they
+are compressed already.
+
+### A password reaches the build as a file, read from OpenBao in the build job
+
+```yaml
+    permissions:
+      contents: read
+      id-token: write                          # the OpenBao login
+    with:
+      registry: <host:port>
+      registry-username: <name>-push
+      openbao-registry-password: github/data/<repo>/registry#password
+      openbao-role: <repo>
+      openbao-build-secrets: '{"profile_password": "github/data/<repo>/profile#password"}'
+```
+
+The job logs in to OpenBao once, as `openbao-role`, at `auth/github-actions`,
+with the OIDC token GitHub mints for it under the audience `openbao`. OpenBao's
+address is `BAO_ADDR` in the runner's environment. `BAO_CACERT` names its CA
+where the system trust lacks it. One login reads every value, and the token is
+revoked once they are read.
+
+- **Each build secret is written to a file only the runner's user reads**,
+  and the build mounts it with `RUN --mount=type=secret,id=<id>`. A step that
+  runs whatever happened removes the files.
+- **The registry password is written into the job's Docker config**, which
+  buildx reads itself. `docker login` would ask the daemon, which refuses a
+  plain-HTTP registry it does not list as insecure. The same step removes the
+  login.
+- **Every value is masked in the log before anything could print it**, a
+  line at a time, so a multi-line value such as a key is masked whole. None
+  reaches a command's arguments.
+
+The registry login runs only where `push` is true, and a pull request's build
+reads the cache without it. So a pull request's call logs in to OpenBao only
+where it names build secrets, which a role bound to the default branch
+refuses.
+
 ## A release retries a GitHub 5xx inside the run before it fails
 
 `go-semantic-release.yml` runs semantic-release up to four times, 15, 30 and
@@ -459,8 +587,16 @@ create a release on GitHub itself, on scratch tags the run deletes.
 `python-publish.yml`'s build and upload steps run in the bats suite, against a
 local pypiserver that already holds part of the release.
 
+`image-build.yml` builds an image twice on each buildx driver, on GitHub-hosted
+runners. The first call pushes it and its cache to ghcr.io. The second, on a
+fresh runner, reads that cache without a secret that every `RUN` needs, so it
+passes only where each step came from the cache. A following job loads the
+second call's artifact and runs the image. The bats suite runs the step that
+reads OpenBao, against a stand-in.
+
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,
-uv, twine, and python-semantic-release by its version on PyPI. semantic-release
+uv, twine, python-semantic-release by its version on PyPI, and the BuildKit
+image the `docker-container` driver starts. semantic-release
 and each of its plugins are downloaded from their GitHub releases and checked
 against a sha256 in the workflow. So semantic-release never asks its plugin
 registry for a plugin. That registry serves both the plugin and its checksum.
