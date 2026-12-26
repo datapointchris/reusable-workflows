@@ -9,8 +9,15 @@ README says what each one does and what a caller writes.
 - `.github/workflows/python-semantic-release.yml`, `python-publish.yml` and
   `go-semantic-release.yml` are the product. Each carries its inputs and
   outputs under `on.workflow_call`.
+- `.github/workflows/validate-stacks.yml` is the product too, and forge renders
+  it whole. `forge repos plan shared-validate` exits 1 where the committed file
+  differs from forge's render, and `forge repos apply shared-validate` rewrites
+  it. A hand edit is lost on the next apply, so a change goes into forge's CI
+  blocks.
 - `.github/workflows/fixtures.yml` runs both release workflows against
-  `tests/fixtures/`, and the Go one's `stage: build`. On a branch it also runs
+  `tests/fixtures/`, and the Go one's `stage: build`. It calls
+  `validate-stacks.yml` once with every stack that has a job, against
+  `tests/fixtures/validate-stacks/`. On a branch it also runs
   both `finish` steps and the staged `upload` step against GitHub itself,
   through `tests/finish-release-against-github.sh`, on scratch tags it deletes.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
@@ -36,7 +43,9 @@ on their next run.
   nothing.
 - **A job's `permissions` can only narrow what the caller grants.** Asking for
   a scope the callers do not grant fails every caller's run before a job
-  starts. The README tells callers to grant `contents: write` and nothing else.
+  starts. The README tells a release workflow's callers to grant
+  `contents: write` and nothing else, and `validate-stacks.yml`'s callers to
+  grant `contents: read` and `actions: write`.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
 - **Caller-level `env` does not reach a called workflow.** Anything a workflow

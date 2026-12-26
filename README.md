@@ -1,7 +1,7 @@
 # reusable-workflows
 
-The release job every repository needs, written once and called with `uses:`.
-Three workflows ship:
+The release and validation jobs every repository needs, written once and called
+with `uses:`. Four workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -13,6 +13,10 @@ Three workflows ship:
   only a tag calls it too. On request it builds Go binaries and primes the Go
   module proxy. Called in stages, it builds them beside the caller's gate and
   publishes only once the gate passes.
+- `validate-stacks.yml` runs a repository's CI from the stacks, components and
+  hooks its `validate.yml` passes in: one job per stack, the pre-commit hooks,
+  and a scan for findings the change adds. forge renders it from the same
+  blocks it renders each repository's own `validate.yml` from.
 
 Copied into each repository, a workflow changes one repository at a time.
 Called by reference, as these are, one release here reaches every caller on its
@@ -97,6 +101,8 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a Go release pass after a GitHub 5xx in its log | the `semrel` step's four attempts | the tags on `origin` before each retry |
 | Why did a Python release pass after a GitHub 5xx in its log | the `release` step's three retries | the tag the failed attempt made in the checkout |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
+| Which checks does this repository's CI run | `validate-stacks.yml` | `stacks`, `components` and `hooks` from the caller's `validate.yml` |
+| Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the passed runs of the caller's `validate.yml` on that tree |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
 
@@ -107,15 +113,20 @@ The called jobs run on the caller's runners, against the caller's checkout.
   or tag. Grant that scope and nothing else. A job asking for a scope the
   caller does not grant fails before it starts. `python-publish.yml` only reads
   the repository, so its calling job grants nothing beyond `contents: read`.
+  `validate-stacks.yml`'s calling job grants `contents: read` and
+  `actions: write`. Its cancel jobs cancel the run once a job fails, and
+  `already-passed` reads earlier runs.
 - **The `concurrency` group**, at the top of the calling workflow. There it
-  covers the publish job beside the release as well.
+  covers the publish job beside the release as well. `validate-stacks.yml` is
+  the exception: it carries its own group, so its caller carries none.
 - **The gate.** `needs:` on the calling job is what keeps an untested commit
   from being released.
 - **The runner.** The `runs-on` input takes JSON, so a self-hosted pool is
   named by its labels: `runs-on: '["self-hosted","<label>"]'` under `with:`. A
   single label is a JSON string inside the YAML one, quotes included, the way
   the input's `default` writes it. That default is a GitHub-hosted Ubuntu
-  runner.
+  runner. `validate-stacks.yml` takes the same JSON in `runs-on`, with no
+  default.
 
 Caller-level `env` does not reach a called workflow. Everything a workflow
 takes from the caller arrives as an input.
@@ -324,6 +335,61 @@ A failed gate throws away the build that ran beside it. The artifact lasts a
 day. After that, re-run all the jobs rather than the failed ones, so `build`
 keeps the files again.
 
+## `validate-stacks.yml` — a repository's CI, run from the facts its `validate.yml` passes in
+
+```yaml
+# .github/workflows/validate.yml
+name: CI
+# already-passed reads the sha a pull request's run tested from its title
+run-name: ${{ github.event_name == 'pull_request' && format('{0} (tests {1})', github.event.pull_request.title, github.sha) || '' }}
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_call:                     # a release calls it as its gate
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    uses: datapointchris/reusable-workflows/.github/workflows/validate-stacks.yml@v1
+    permissions:
+      actions: write                 # the cancel jobs; already-passed reads runs
+      contents: read
+    with:
+      stacks: '["go", "docker"]'
+      components: '{"go": [{"dir": "api"}, {"dir": "worker"}]}'
+      hooks: '["check-yaml", "gofumpt", "golangci-lint"]'
+      runs-on: '["ubuntu-26.04"]'
+```
+
+Each input is a string, because a called workflow takes no list. So every list
+arrives as JSON.
+
+- **The caller's file is named `validate.yml`.** The concurrency group and
+  `already-passed` both find the caller's runs by that name.
+- **The `run-name` records what a pull request's run tested.** That run checks
+  out the pull request merged into its base. `already-passed` reads that
+  merge's sha from the end of the run's title. Without it, a push to main runs
+  every job again.
+- **Each stack's job is a matrix over that stack's components.** A component's
+  job keeps the name a repository's own `validate.yml` gives it, such as
+  `Go tests and vulnerabilities in api`.
+- **docker runs no job.** In the hooks job, it installs Docker Compose for the
+  hooks that parse compose files.
+- **The hooks job runs every hook in one step**, each in a log group of its
+  own. A failed hook gets an annotation naming it. The tflint hooks run in a
+  second step, the only one holding `GITHUB_TOKEN`.
+- **A component's own `runs-on` replaces the input for that component's
+  jobs.** `hooks-runs-on` names the labels for the jobs that start no
+  container: `already-passed`, the hooks job, `added-findings` and each cancel
+  job.
+- **A repository's custom jobs stay in its own `validate.yml`.** No input
+  carries them.
+- **Every Go build runs with `GOFLAGS=-trimpath`**, so a build cache restored
+  on another runner finds the same keys.
+
 ## A release retries a GitHub 5xx inside the run before it fails
 
 `go-semantic-release.yml` runs semantic-release up to four times, 15, 30 and
@@ -457,7 +523,9 @@ is cut. The Python workflow computes a release without writing one. The Go
 workflow builds a goreleaser snapshot. On a branch, both finish steps also
 create a release on GitHub itself, on scratch tags the run deletes.
 `python-publish.yml`'s build and upload steps run in the bats suite, against a
-local pypiserver that already holds part of the release.
+local pypiserver that already holds part of the release. `validate-stacks.yml`
+runs against `tests/fixtures/validate-stacks`, one project for each stack with
+a job.
 
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,
 uv, twine, and python-semantic-release by its version on PyPI. semantic-release

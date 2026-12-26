@@ -21,10 +21,13 @@ jobs:
       actions: write
       contents: read
 
+  # actions: write is for validate-stacks.yml's fixture, whose cancel jobs
+  # cancel the run once a job fails.
   fixtures:
     needs: validate
     uses: ./.github/workflows/fixtures.yml
     permissions:
+      actions: write
       contents: write
 
   # When go-semantic-release.yml's semver job fails here, major-tag is skipped

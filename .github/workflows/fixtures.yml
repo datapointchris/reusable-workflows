@@ -61,6 +61,28 @@ jobs:
       directory: tests/fixtures/go
       version: 0.0.0-fixture
 
+  # validate-stacks.yml with every stack that runs a job, each against its
+  # fixture. The hooks job sets up go, vue and terraform, and runs two of this
+  # repository's own hooks. On main, release.yml calls this workflow, and
+  # already-passed skips every job where this tree's pull request passed
+  # validate.yml.
+  validate-stacks:
+    uses: ./.github/workflows/validate-stacks.yml
+    permissions:
+      actions: write
+      contents: read
+    with:
+      stacks: '["python", "go", "rust", "vue", "terraform"]'
+      components: >-
+        {"python": [{"dir": "tests/fixtures/validate-stacks/python", "uv-python": "3.13"}],
+        "go": [{"dir": "tests/fixtures/validate-stacks/go"}],
+        "rust": [{"dir": "tests/fixtures/validate-stacks/rust"}],
+        "vue": [{"dir": "tests/fixtures/validate-stacks/vue"}],
+        "terraform": [{"dir": "tests/fixtures/validate-stacks/terraform"}]}
+      hooks: '["check-yaml", "end-of-file-fixer"]'
+      uv-python: "3.13"
+      runs-on: '["ubuntu-26.04"]'
+
   # noop and dry skip both finish steps. The bats suite answers their requests
   # from a stub that accepts any body. This job sends them to GitHub itself, on
   # scratch tags it deletes on exit, and uploads what staged-build kept to the
