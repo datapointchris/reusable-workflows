@@ -158,10 +158,12 @@ where its tool is pinned:
   holds only `contents: read`, so it cannot share the goreleaser job, and the
   two steps move together. The `files` step lists the upload types of that
   goreleaser release, so a goreleaser bump checks them again.
-- uv by the `VERSION` of the "Download uv" step, which checks each Linux
-  build against its sha256. Both Python workflows carry the same download
-  step, and the two move together. The fleet library's `pinned-versions.json`
-  declares the uv release, and both steps take it.
+- uv by the `uv_version` line of the "Download uv" step, which checks each
+  Linux build against its `uv_sha256` or `uv_sha256_arm64`. Both Python
+  workflows carry the same download step. forge sets `uv_version` in both, on
+  each apply here, to the release the fleet library's `pinned-versions.json`
+  pins as the uv-pre-commit hook's rev. A person moves both sha256 lines in
+  both steps. A bump that leaves one behind fails that step in `fixtures.yml`.
 - python-semantic-release by `--from python-semantic-release==<version>` on
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.

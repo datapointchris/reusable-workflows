@@ -65,11 +65,11 @@ jobs:
       # The same uv, downloaded the same way, as python-semantic-release.yml.
       - name: Download uv
         id: uv
-        env:
-          VERSION: 0.12.24
-          SHA256_X64: b4dfaef47d491a7296981f8374a4595f55dbf84e8937c8ecd2983574d8bb3da6
-          SHA256_ARM64: 5231be65f496304623895dacdbf1de8504fec90303684bdf05805aa34414dd21
         run: |
+          uv_version="0.12.24"
+          uv_sha256="b4dfaef47d491a7296981f8374a4595f55dbf84e8937c8ecd2983574d8bb3da6"
+          uv_sha256_arm64="5231be65f496304623895dacdbf1de8504fec90303684bdf05805aa34414dd21"
+
           download_release_asset() {
             if [ -n "${DOWNLOAD_MIRROR:-}" ] &&
               curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$DOWNLOAD_MIRROR/${2#https://}"; then
@@ -79,8 +79,8 @@ jobs:
           }
 
           case "$RUNNER_ARCH" in
-            X64) arch=x86_64 sha256=$SHA256_X64 ;;
-            ARM64) arch=aarch64 sha256=$SHA256_ARM64 ;;
+            X64) arch=x86_64 sha256=$uv_sha256 ;;
+            ARM64) arch=aarch64 sha256=$uv_sha256_arm64 ;;
             *)
               echo "::error::no uv build is pinned for runner architecture ${RUNNER_ARCH}"
               exit 1
@@ -89,7 +89,7 @@ jobs:
           name="uv-${arch}-unknown-linux-gnu"
           archive="${RUNNER_TEMP}/${name}.tar.gz"
           download_release_asset "$archive" \
-            "https://github.com/astral-sh/uv/releases/download/${VERSION}/${name}.tar.gz"
+            "https://github.com/astral-sh/uv/releases/download/${uv_version}/${name}.tar.gz"
           echo "${sha256}  ${archive}" | sha256sum -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           echo "path=${RUNNER_TEMP}/${name}/uv" >> "$GITHUB_OUTPUT"
