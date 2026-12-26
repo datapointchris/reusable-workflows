@@ -87,3 +87,139 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_DIST: ${{ runner.temp }}/goreleaser-dist
         run: tests/finish-release-against-github.sh
+
+  # webapp-deploy.yml's deploy mode pins tests/fixtures/webapp's compose file
+  # to the image webapp-deploy-image pushes, once by digest and once by tag,
+  # and pushes the render as a deploy directory. A second call renders it
+  # again and finds those bytes already published. webapp-deploy-check then
+  # renders the expected file on its own and compares.
+  #
+  # A job that calls a workflow takes no service container, so the image and
+  # the deploy directory go to ghcr.io, the registry a GitHub-hosted caller
+  # uses. Each is tagged with this run's id and attempt, so no other run reads
+  # them, and a re-run's image, with its new digest, meets no published
+  # version. tests/webapp-redeploy.bats covers the redeploy mode, against
+  # stubs a called job could not reach.
+  webapp-deploy-image:
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Push a one-file image for the deploy directory to pin
+        id: push
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}/webapp-deploy-fixture
+          TAG: ${{ github.run_id }}-${{ github.run_attempt }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          context=$(mktemp -d)
+          echo "$TAG" > "$context/tag"
+          printf 'FROM scratch\nCOPY tag /\n' | docker build --quiet --tag "$IMAGE:$TAG" --file - "$context"
+          docker push --quiet "$IMAGE:$TAG"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -er .digest)
+          echo "Pushed $IMAGE:$TAG as $digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  webapp-deploy-push:
+    needs: webapp-deploy-image
+    uses: ./.github/workflows/webapp-deploy.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      mode: deploy
+      deploy-directory: ghcr.io/${{ github.repository }}/webapp-deploy-fixture/deploy
+      version: ${{ github.run_id }}-${{ github.run_attempt }}
+      compose-file: tests/fixtures/webapp/docker-compose.yml
+      images: |
+        webapp-fixture-api=ghcr.io/${{ github.repository }}/webapp-deploy-fixture@${{ needs.webapp-deploy-image.outputs.digest }}
+        ghcr.io/example/webapp-fixture-web:latest=ghcr.io/${{ github.repository }}/webapp-deploy-fixture:${{ github.run_id }}-${{ github.run_attempt }}
+
+  webapp-deploy-repush:
+    needs: [webapp-deploy-image, webapp-deploy-push]
+    uses: ./.github/workflows/webapp-deploy.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      mode: deploy
+      deploy-directory: ghcr.io/${{ github.repository }}/webapp-deploy-fixture/deploy
+      version: ${{ github.run_id }}-${{ github.run_attempt }}
+      compose-file: tests/fixtures/webapp/docker-compose.yml
+      images: |
+        webapp-fixture-api=ghcr.io/${{ github.repository }}/webapp-deploy-fixture@${{ needs.webapp-deploy-image.outputs.digest }}
+        ghcr.io/example/webapp-fixture-web:latest=ghcr.io/${{ github.repository }}/webapp-deploy-fixture:${{ github.run_id }}-${{ github.run_attempt }}
+
+  webapp-deploy-check:
+    needs: [webapp-deploy-image, webapp-deploy-push, webapp-deploy-repush]
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check both calls published one render, with each pin in place
+        env:
+          DEPLOY_DIRECTORY: ghcr.io/${{ github.repository }}/webapp-deploy-fixture/deploy
+          PINNED: ghcr.io/${{ github.repository }}/webapp-deploy-fixture@${{ needs.webapp-deploy-image.outputs.digest }}
+          PUSHED: ${{ needs.webapp-deploy-push.outputs.deploy-directory }}
+          REPUSHED: ${{ needs.webapp-deploy-repush.outputs.deploy-directory }}
+          PUSHED_SHA256: ${{ needs.webapp-deploy-push.outputs.compose-sha256 }}
+          REPUSHED_SHA256: ${{ needs.webapp-deploy-repush.outputs.compose-sha256 }}
+        run: |
+          expected=$(sed -e "s|^    image: webapp-fixture-api\$|    image: $PINNED|" \
+            -e "s|^    image: ghcr.io/example/webapp-fixture-web:latest\$|    image: $PINNED|" \
+            tests/fixtures/webapp/docker-compose.yml | sha256sum | cut -d' ' -f1)
+          failed=false
+          if [[ ! $PUSHED =~ ^"$DEPLOY_DIRECTORY"@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the first call's deploy-directory output is '$PUSHED'"
+            failed=true
+          fi
+          if [ "$REPUSHED" != "$PUSHED" ]; then
+            echo "::error::the second call published '$REPUSHED', where the first published '$PUSHED'"
+            failed=true
+          fi
+          if [ "$PUSHED_SHA256" != "$expected" ] || [ "$REPUSHED_SHA256" != "$expected" ]; then
+            echo "::error::the calls rendered compose files with sha256 '$PUSHED_SHA256' and '$REPUSHED_SHA256', where '$expected' was expected"
+            failed=true
+          fi
+          [ "$failed" = false ] || exit 1
+          echo "Both calls published $PUSHED, holding the expected render, sha256 $expected"
+
+  # Each run adds an image and a deploy directory, so each run removes the
+  # versions over a day old. A run still in flight has nothing that old. The
+  # repository published both packages from a workflow, so its token holds
+  # admin on them. A package an earlier job never created answers 404, and
+  # holds nothing to remove.
+  webapp-deploy-prune:
+    needs: webapp-deploy-check
+    if: always()
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+    steps:
+      - name: Delete the fixture packages' versions over a day old
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          cutoff=$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)
+          for name in webapp-deploy-fixture webapp-deploy-fixture/deploy; do
+            package=$(jq -rn --arg name "${GITHUB_REPOSITORY#*/}/$name" '$name | @uri')
+            versions="/users/$OWNER/packages/container/$package/versions"
+            if ! listed=$(gh api --paginate "$versions" --jq ".[] | select(.created_at < \"$cutoff\") | .id" 2> "$RUNNER_TEMP/list.err"); then
+              if grep -q 'HTTP 404' "$RUNNER_TEMP/list.err"; then
+                echo "$name has no package yet"
+                continue
+              fi
+              cat "$RUNNER_TEMP/list.err" >&2
+              exit 1
+            fi
+            for id in $listed; do
+              gh api -X DELETE "$versions/$id"
+            done
+            echo "Deleted $(wc -w <<< "$listed") versions of $name created before $cutoff"
+          done

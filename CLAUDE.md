@@ -6,13 +6,15 @@ README says what each one does and what a caller writes.
 
 ## Layout
 
-- `.github/workflows/python-semantic-release.yml`, `python-publish.yml` and
-  `go-semantic-release.yml` are the product. Each carries its inputs and
-  outputs under `on.workflow_call`.
+- `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
+  `go-semantic-release.yml` and `webapp-deploy.yml` are the product. Each
+  carries its inputs and outputs under `on.workflow_call`.
 - `.github/workflows/fixtures.yml` runs both release workflows against
   `tests/fixtures/`, and the Go one's `stage: build`. On a branch it also runs
   both `finish` steps and the staged `upload` step against GitHub itself,
   through `tests/finish-release-against-github.sh`, on scratch tags it deletes.
+  It pushes `tests/fixtures/webapp`'s deploy directory to ghcr.io through
+  `webapp-deploy.yml`, and prunes the packages that leaves.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
   step id. They run against scratch repositories, a bare repository standing
   in for `origin`, `tests/github-api-stub.py`, and a local pypiserver at the
@@ -66,6 +68,8 @@ A new step that pushes, tags or creates a release takes the same condition.
 Under `stage: publish`, the upload reads the `released` step's version, and
 `released` skips where `tip` sets `superseded`. `stage: version` and
 `stage: build` write nothing to the remote, so neither runs `tip`.
+`webapp-deploy.yml` writes no git ref either. Its deploy directory is versioned
+by the commit, and a push refuses other bytes under a published version.
 
 A re-run finishing its own tag is not superseded. The step works that out from
 where the tags sit, never from `GITHUB_RUN_ATTEMPT`. A re-run after a failed
@@ -120,6 +124,9 @@ where its tool is pinned:
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.
 - twine by `--from twine==<version>` in `python-publish.yml`'s check step.
+- ORAS by the `ORAS_VERSION` of `webapp-deploy.yml`'s `oras` step, which checks
+  the linux amd64 build against the `ORAS_SHA256` beside it. `fixtures.yml`
+  pushes and pulls through it on every branch push.
 
 A pin moves only in a commit here. `fixtures.yml` runs both release workflows at
 their pins before any caller sees them. It does not run `python-publish.yml`.

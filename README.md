@@ -1,7 +1,7 @@
 # reusable-workflows
 
 The release job every repository needs, written once and called with `uses:`.
-Three workflows ship:
+Four workflows ship:
 
 - `python-semantic-release.yml` versions a Python project from its
   conventional commits. It tags the version and creates the GitHub release.
@@ -13,6 +13,9 @@ Three workflows ship:
   only a tag calls it too. On request it builds Go binaries and primes the Go
   module proxy. Called in stages, it builds them beside the caller's gate and
   publishes only once the gate passes.
+- `webapp-deploy.yml` ships a web app's release to its host. It pushes the
+  app's compose file with each image pinned by digest, or sends a deploy
+  webhook the release again with no new commit.
 
 Copied into each repository, a workflow changes one repository at a time.
 Called by reference, as these are, one release here reaches every caller on its
@@ -97,6 +100,8 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a Go release pass after a GitHub 5xx in its log | the `semrel` step's four attempts | the tags on `origin` before each retry |
 | Why did a Python release pass after a GitHub 5xx in its log | the `release` step's three retries | the tag the failed attempt made in the checkout |
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
+| How does a web app's host get the images this run built | `webapp-deploy.yml` with `mode: deploy` | the compose file, and each image's digest or tag |
+| How is a web app's release deployed again with no new commit | `webapp-deploy.yml` with `mode: redeploy` | the newest finished run of the release workflow at the commit |
 
 ## The caller keeps the permissions, the concurrency group, the gate and the runner
 
@@ -441,6 +446,79 @@ One job of a run prints it, and the step is skipped in every other job:
 A re-run of a commit that is already released names that release again. A run
 under `noop` or `dry` prints nothing, and neither does a failed job.
 
+## `webapp-deploy.yml` — a web app's compose file pushed with each image pinned by digest, or its release sent to the deploy webhook again
+
+A web app's host runs its deploy directory: the app's compose file with each
+image pinned to a digest, pushed with ORAS as
+`<deploy-directory>:sha-<the commit's first 12 characters>`. A deploy receiver
+pulls that version once the release run finishes. `mode` picks one of two
+jobs.
+
+`mode: deploy` pushes the deploy directory. It runs after the image builds, in
+the same run:
+
+```yaml
+  deploy-directory:
+    needs: [image-api, image-web]
+    uses: datapointchris/reusable-workflows/.github/workflows/webapp-deploy.yml@v1
+    permissions:
+      contents: read
+      packages: write                    # pushes to ghcr.io with the job's token
+    with:
+      mode: deploy
+      deploy-directory: ghcr.io/<owner>/<app>/deploy
+      images: |                          # <an image line's whole value>=<what pins it>
+        <app>-api=ghcr.io/<owner>/<app>-api@${{ needs.image-api.outputs.digest }}
+        ghcr.io/<owner>/<app>-web:latest=ghcr.io/<owner>/<app>-web:${{ needs.image-web.outputs.version }}
+```
+
+- **Each pin replaces the one image line whose whole value it names.** The
+  registry resolves a reference by tag to its digest, so the line names a
+  digest either way.
+- **A line no pin names stays as written**, such as a database pulled by its
+  tag. A line that names neither a tag nor a digest fails the render, because
+  the host would pull whatever `:latest` is then.
+- **A published version is never replaced.** A re-run that renders the same
+  bytes pushes nothing, and other bytes under a published version fail the
+  job. Every push is pulled back by its tag and compared byte for byte.
+- **A registry that takes a password from OpenBao** takes `registry`,
+  `registry-username`, `openbao-registry-password` and `openbao-role`. Its
+  calling job grants `id-token: write` in place of `packages: write`. A
+  registry served over plain HTTP also takes `plain-http: true`. The OIDC token
+  names this file as its `job_workflow_ref`, in place of the caller's, so
+  OpenBao's role has to accept it.
+
+`mode: redeploy` sends the receiver the newest finished run of the caller's
+release workflow at the dispatched commit, as GitHub's `workflow_run.completed`
+would. It rebuilds nothing:
+
+```yaml
+on:
+  workflow_dispatch:
+
+jobs:
+  redeploy:
+    uses: datapointchris/reusable-workflows/.github/workflows/webapp-deploy.yml@v1
+    permissions:
+      actions: read                      # reads the release runs and their jobs
+    with:
+      mode: redeploy
+      webhook-url: https://<receiver>/hooks/<app>
+      release-workflow: release.yml      # the file whose runs the receiver deploys
+    secrets:
+      WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+```
+
+- **`X-Hub-Signature-256` is an HMAC-SHA256 of the payload under
+  `WEBHOOK_SECRET`.** The key reaches openssl on stdin, never a command line.
+- **A release run can succeed without building**, where its push changed
+  nothing the images read. `jobs-that-built-the-release` then names the jobs
+  that build it. Redeploy sends the newest run, at or before the commit's, in
+  which each of them succeeded.
+
+A receiver that reads job names sees a called job as `<calling job's name> /
+<called job's name>`, such as `deploy-directory / Push the deploy directory`.
+
 ## Callers pin `@v1`, and a change reaches them only through a release
 
 ```bash
@@ -457,10 +535,12 @@ is cut. The Python workflow computes a release without writing one. The Go
 workflow builds a goreleaser snapshot. On a branch, both finish steps also
 create a release on GitHub itself, on scratch tags the run deletes.
 `python-publish.yml`'s build and upload steps run in the bats suite, against a
-local pypiserver that already holds part of the release.
+local pypiserver that already holds part of the release. `webapp-deploy.yml`
+pushes a fixture's deploy directory to ghcr.io twice, and its redeploy steps
+run in the bats suite against a stub of the Actions API and the webhook.
 
 The tools inside are pinned too: semantic-release and its plugins, goreleaser,
-uv, twine, and python-semantic-release by its version on PyPI. semantic-release
+uv, twine, ORAS, and python-semantic-release by its version on PyPI. semantic-release
 and each of its plugins are downloaded from their GitHub releases and checked
 against a sha256 in the workflow. So semantic-release never asks its plugin
 registry for a plugin. That registry serves both the plugin and its checksum.
