@@ -65,12 +65,15 @@ jobs:
   # fixture. The hooks job sets up go, vue and terraform, and runs two of this
   # repository's own hooks. This workflow names itself as the caller. No pull
   # request runs it, so no earlier run vouches for a tree, and every job runs
-  # on main as on a branch.
+  # on main as on a branch. The cache registry reaches nothing, so each job
+  # checks the cache actions out and restores cold. On main, save-main-caches
+  # runs, and its refused saves leave the run green.
   validate-stacks:
     uses: ./.github/workflows/validate-stacks.yml
     permissions:
       actions: write
       contents: read
+      id-token: write
     with:
       stacks: '["python", "go", "rust", "vue", "terraform"]'
       components: >-
@@ -82,7 +85,39 @@ jobs:
       hooks: '["check-yaml", "end-of-file-fixer"]'
       uv-python: "3.13"
       runs-on: '["ubuntu-26.04"]'
+      cache-registry: "127.0.0.1:9"
       caller-workflow-file: fixtures.yml
+
+  # cache-restore's and cache-save's scripts against a Zot in Docker, with
+  # tests/openbao-stub.py standing in for OpenBao. A job that calls a reusable
+  # workflow can run no service container, so these run the scripts
+  # themselves. The round trip saves the main scope's Go caches with a push
+  # identity, restores them into an empty directory, and has a pull request's
+  # identity refused.
+  cache-actions-round-trip:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/fixtures/validate-stacks/go/go.mod
+          cache: false
+
+      - name: Save and restore the main scope's archives through Zot
+        run: tests/cache-actions-against-zot.sh round-trip
+
+  # A registry that sends a layer's first KiB and then nothing. The restore
+  # gives up at its 180 s and the job runs cold.
+  cache-restore-from-a-hanging-registry:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore from a registry that never finishes sending the layer
+        run: tests/cache-actions-against-zot.sh hanging-registry
 
   # noop and dry skip both finish steps. The bats suite answers their requests
   # from a stub that accepts any body. This job sends them to GitHub itself, on

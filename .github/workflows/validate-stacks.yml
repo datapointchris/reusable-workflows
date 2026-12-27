@@ -1,11 +1,12 @@
-# forge-toolchain: 77
+# forge-toolchain: 78
 name: Validate stacks
 
 # forge renders this file from its CI blocks, the blocks each repository's
 # validate.yml was rendered from, and a hand edit is lost on the next render.
 # A repository's validate.yml can call it, passing its stacks, components,
 # hooks and runner labels. Each job names the permissions it uses, and the
-# calling job grants contents: read and actions: write, their union.
+# calling job grants their union: contents: read, actions: write and
+# id-token: write.
 on:
   workflow_call:
     inputs:
@@ -38,7 +39,12 @@ on:
         type: string
         required: true
       hooks-runs-on:
-        description: "The labels as a JSON array for the jobs that start no container: already-passed, hooks, added-findings and each cancel job. Empty takes runs-on."
+        description: "The labels as a JSON array for the jobs that start no container: already-passed, hooks, added-findings, save-main-caches and each cancel job. Empty takes runs-on."
+        type: string
+        required: false
+        default: ""
+      cache-registry:
+        description: "The registry holding the repo's CI cache archives, as host:port over plain HTTP, or with https:// for TLS. Every job restores the main scope's archives of the caches it reads, and save-main-caches writes them on main. Empty restores and saves nothing, as on a hosted runner."
         type: string
         required: false
         default: ""
@@ -264,6 +270,35 @@ jobs:
         uses: actions/checkout@v7
 
       # generated:python
+      # The cache actions are this workflow's own repository's, checked out at
+      # the commit this workflow runs from, so they move with it. A local action
+      # resolves from the workspace, so they sit in it, in a directory holding
+      # no source a stack's tools read: the two actions and the OpenBao login.
+      - name: Check out the cache actions at this workflow's commit
+        if: ${{ inputs.cache-registry != '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .reusable-workflows
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/
+            /release/with-openbao-login
+          persist-credentials: false
+
+      # The main scope alone, which only save-main-caches writes, on main. A
+      # job of a pull request reads it and writes nothing back. Where
+      # the archive is missing or unreadable, the restore leaves the tool an
+      # empty directory of the job's own and passes, so the job runs cold.
+      - name: Restore the main scope's uv cache
+        if: ${{ inputs.cache-registry != '' }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: uv
+
       # enable-cache is left at setup-uv's `auto`, which caches on a hosted
       # runner only. Every repo's self-hosted runner shares one ~/.cache/uv
       # that outlives the job, so there the post step's prune and upload are
@@ -334,6 +369,35 @@ jobs:
         uses: actions/checkout@v7
 
       # generated:python-floors
+      # The cache actions are this workflow's own repository's, checked out at
+      # the commit this workflow runs from, so they move with it. A local action
+      # resolves from the workspace, so they sit in it, in a directory holding
+      # no source a stack's tools read: the two actions and the OpenBao login.
+      - name: Check out the cache actions at this workflow's commit
+        if: ${{ inputs.cache-registry != '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .reusable-workflows
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/
+            /release/with-openbao-login
+          persist-credentials: false
+
+      # The main scope alone, which only save-main-caches writes, on main. A
+      # job of a pull request reads it and writes nothing back. Where
+      # the archive is missing or unreadable, the restore leaves the tool an
+      # empty directory of the job's own and passes, so the job runs cold.
+      - name: Restore the main scope's uv cache
+        if: ${{ inputs.cache-registry != '' }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: uv
+
       # A lower bound in pyproject.toml claims the code works at that release,
       # and the python job installs only what uv.lock holds, which sits above
       # it. This job installs the distribution's own dependencies at their
@@ -529,6 +593,43 @@ jobs:
         uses: actions/checkout@v7
 
       # generated:go
+      # The cache actions are this workflow's own repository's, checked out at
+      # the commit this workflow runs from, so they move with it. A local action
+      # resolves from the workspace, so they sit in it, in a directory holding
+      # no source a stack's tools read: the two actions and the OpenBao login.
+      - name: Check out the cache actions at this workflow's commit
+        if: ${{ inputs.cache-registry != '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .reusable-workflows
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/
+            /release/with-openbao-login
+          persist-credentials: false
+
+      # The main scope alone, which only save-main-caches writes, on main. A
+      # job of a pull request reads it and writes nothing back. Where
+      # the archive is missing or unreadable, the restore leaves the tool an
+      # empty directory of the job's own and passes, so the job runs cold.
+      - name: Restore the main scope's go-build cache
+        if: ${{ inputs.cache-registry != '' }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: go-build
+
+      - name: Restore the main scope's go-mod cache
+        if: ${{ inputs.cache-registry != '' }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: go-mod
+
       # The go on PATH, which this job's tests or its Go hooks call. Each
       # job that needs Go installs it here.
       - name: Install the Go ${{ matrix.component.dir }}/go.mod names
@@ -814,6 +915,67 @@ jobs:
         uses: actions/checkout@v7
 
       # generated:hooks
+      # The cache actions are this workflow's own repository's, checked out at
+      # the commit this workflow runs from, so they move with it. A local action
+      # resolves from the workspace, so they sit in it, in a directory holding
+      # no source a stack's tools read: the two actions and the OpenBao login.
+      - name: Check out the cache actions at this workflow's commit
+        if: ${{ inputs.cache-registry != '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .reusable-workflows
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/
+            /release/with-openbao-login
+          persist-credentials: false
+
+      # The main scope alone, which only save-main-caches writes, on main. A
+      # job of a pull request reads it and writes nothing back. Where
+      # the archive is missing or unreadable, the restore leaves the tool an
+      # empty directory of the job's own and passes, so the job runs cold.
+      - name: Restore the main scope's pre-commit cache
+        if: ${{ inputs.cache-registry != '' }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: pre-commit
+
+      - name: Restore the main scope's uv cache
+        if: ${{ inputs.cache-registry != '' }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: uv
+
+      - name: Restore the main scope's go-build cache
+        if: ${{ (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'go')) }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: go-build
+
+      - name: Restore the main scope's go-mod cache
+        if: ${{ (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'go')) }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: go-mod
+
+      - name: Restore the main scope's golangci-lint cache
+        if: ${{ (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'go')) }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: golangci-lint
+
       # The go on PATH, which this job's tests or its Go hooks call. Each
       # job that needs Go installs it here.
       - name: Install the Go ${{ fromJSON(inputs.components).go[0].dir }}/go.mod names
@@ -1483,3 +1645,197 @@ jobs:
           -H "Authorization: Bearer $GH_TOKEN"
           -H "Accept: application/vnd.github+json"
           "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+
+  save-main-caches:
+    name: "Save the main scope's caches"
+    if: ${{ inputs.cache-registry != '' && github.ref == 'refs/heads/main' }}
+    runs-on: ${{ fromJSON(inputs.hooks-runs-on || inputs.runs-on) }}
+    timeout-minutes: 60
+    continue-on-error: true
+    permissions:
+      # The saves log in to OpenBao with the job's OIDC token.
+      contents: read
+      id-token: write
+    steps:
+
+      - name: Check out the commit
+        uses: actions/checkout@v7
+
+      # generated:save-main-caches
+      # The cache actions are this workflow's own repository's, checked out at
+      # the commit this workflow runs from, so they move with it. A local action
+      # resolves from the workspace, so they sit in it, in a directory holding
+      # no source a stack's tools read: the two actions and the OpenBao login.
+      - name: Check out the cache actions at this workflow's commit
+        if: ${{ inputs.cache-registry != '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .reusable-workflows
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/actions/
+            /release/with-openbao-login
+          persist-credentials: false
+
+      # The main scope alone, which only save-main-caches writes, on main. A
+      # job of a pull request reads it and writes nothing back. Where
+      # the archive is missing or unreadable, the restore leaves the tool an
+      # empty directory of the job's own and passes, so the job runs cold.
+      - name: Restore the main scope's go-build cache
+        if: ${{ (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'go')) }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: go-build
+
+      - name: Restore the main scope's go-mod cache
+        if: ${{ (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'go')) }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: go-mod
+
+      - name: Restore the main scope's golangci-lint cache
+        if: ${{ (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'go') && join(fromJSON(inputs.hooks), '') != '') }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: golangci-lint
+
+      - name: Restore the main scope's uv cache
+        if: ${{ (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'python') || join(fromJSON(inputs.hooks), '') != '') }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: uv
+
+      - name: Restore the main scope's pre-commit cache
+        if: ${{ (inputs.cache-registry != '') && (join(fromJSON(inputs.hooks), '') != '') }}
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: pre-commit
+
+      # The go on PATH, which this job's tests or its Go hooks call. Each
+      # job that needs Go installs it here.
+      - name: Install the Go ${{ fromJSON(inputs.components).go[0].dir }}/go.mod names
+        if: ${{ contains(fromJSON(inputs.stacks), 'go') }}
+        uses: actions/setup-go@v7
+        with:
+          # Action inputs resolve from the workspace root, not the job's
+          # working-directory, so this needs the component path.
+          go-version-file: "${{ fromJSON(inputs.components).go[0].dir }}/go.mod"
+          cache: ${{ !contains(fromJSON(inputs.hooks-runs-on || inputs.runs-on), 'self-hosted') }}
+          cache-dependency-path: ${{ format('{0}/go.sum', join(fromJSON(inputs.components).go.*.dir, fromJSON('"/go.sum\n"'))) }}
+
+      # The jobs above restore the main scope, so this job fills every cache
+      # they read. It builds what they build, warms what they warm, and
+      # compiles the tests without running them, which the go job does.
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.12.24"
+
+      - name: Install Node for the hooks
+        if: ${{ join(fromJSON(inputs.hooks), '') != '' }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      # Each module's go switches to the toolchain its go.mod names, as the
+      # hooks job lets it. govulncheck is the go job's, at its pin.
+      - name: Build each Go component and compile its tests
+        if: ${{ contains(fromJSON(inputs.stacks), 'go') }}
+        continue-on-error: true
+        env:
+          COMPONENT_DIRS: ${{ join(fromJSON(inputs.components).go.*.dir, ' ') }}
+        run: |
+          export GOTOOLCHAIN=auto
+          for dir in $COMPONENT_DIRS; do
+            echo "::group::go build in $dir"
+            (cd "$GITHUB_WORKSPACE/$dir" && go build ./... && go test -run '^$' ./...)
+            echo "::endgroup::"
+          done
+          go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+
+      - name: Sync each Python component's locked dependencies
+        if: ${{ contains(fromJSON(inputs.stacks), 'python') }}
+        continue-on-error: true
+        env:
+          COMPONENT_DIRS: ${{ join(fromJSON(inputs.components).python.*.dir, ' ') }}
+        run: |
+          for dir in $COMPONENT_DIRS; do
+            echo "::group::uv sync in $dir"
+            (cd "$GITHUB_WORKSPACE/$dir" && uv sync --all-extras --dev)
+            echo "::endgroup::"
+          done
+
+      # pre-commit installs a hook's environment before it looks for files, so
+      # a hook run with no files to check builds its environment and stops
+      # there. golangci-lint runs over every file, because its cache holds what
+      # each run analyzed. A finding is the hooks job's to report, not this
+      # job's.
+      - name: Install each hook's environment, and lint the Go code
+        if: ${{ join(fromJSON(inputs.hooks), '') != '' }}
+        continue-on-error: true
+        env:
+          HOOKS: ${{ join(fromJSON(inputs.hooks), ' ') }}
+        run: |
+          export GOTOOLCHAIN=auto
+          for hook in $HOOKS; do
+            echo "::group::pre-commit run $hook"
+            scope=(--files)
+            case $hook in golangci-lint | golangci-lint-*) scope=(--all-files) ;; esac
+            uvx --python 3.13 --exclude-newer 2026-12-08T00:00:00Z pre-commit@4.7.0 run "$hook" "${scope[@]}" || true
+            echo "::endgroup::"
+          done
+
+      # Each save logs in to OpenBao as the repo's main-scope role, which admits
+      # this job alone, on main. A save that fails leaves main's archive as it
+      # was and passes.
+      - name: Save the main scope's go-build cache
+        if: ${{ (!cancelled()) && (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'go')) }}
+        uses: ./.reusable-workflows/.github/actions/cache-save
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: go-build
+
+      - name: Save the main scope's go-mod cache
+        if: ${{ (!cancelled()) && (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'go')) }}
+        uses: ./.reusable-workflows/.github/actions/cache-save
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: go-mod
+
+      - name: Save the main scope's golangci-lint cache
+        if: ${{ (!cancelled()) && (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'go') && join(fromJSON(inputs.hooks), '') != '') }}
+        uses: ./.reusable-workflows/.github/actions/cache-save
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: golangci-lint
+
+      - name: Save the main scope's uv cache
+        if: ${{ (!cancelled()) && (inputs.cache-registry != '') && (contains(fromJSON(inputs.stacks), 'python') || join(fromJSON(inputs.hooks), '') != '') }}
+        uses: ./.reusable-workflows/.github/actions/cache-save
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: uv
+
+      - name: Save the main scope's pre-commit cache
+        if: ${{ (!cancelled()) && (inputs.cache-registry != '') && (join(fromJSON(inputs.hooks), '') != '') }}
+        uses: ./.reusable-workflows/.github/actions/cache-save
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: main
+          tool: pre-commit

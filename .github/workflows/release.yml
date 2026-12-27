@@ -32,6 +32,7 @@ jobs:
     permissions:
       actions: write
       contents: write
+      id-token: write
       packages: write
 
   # When go-semantic-release.yml's semver job fails here, major-tag is skipped

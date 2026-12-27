@@ -32,6 +32,9 @@ repository needs, written once and called with `uses:`. These workflows ship:
 - `delete-run-artifact.yml` deletes an artifact from the caller's run once
   the jobs that read it are done, so it lives minutes rather than its
   retention.
+- The `cache-restore` and `cache-save` actions under `.github/actions/` pull
+  and push one tool's cache directory as an archive in an OCI registry. The
+  workflows here call them where the caller names a cache registry.
 
 Copied into each repository, a workflow changes one repository at a time.
 Called by reference, as these are, one release here reaches every caller on its
@@ -123,6 +126,8 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a docs run push nothing to GitHub Pages | the gh-pages step's notice | the commit `gh-pages` last published |
 | Which checks does this repository's CI run | `validate-stacks.yml` | `stacks`, `components` and `hooks` from the caller's `validate.yml` |
 | Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the caller's passed runs on that tree, found by `caller-workflow-file` |
+| How does a self-hosted job start from main's caches | `validate-stacks.yml`'s `cache-registry` | the main scope's archives, which only `save-main-caches` writes |
+| Why did a job run cold | the restore's line in the job summary | the archive's manifest and layer in the registry |
 | How does an image build on a runner that refuses a privileged container | `image-build.yml` on the `docker` driver | the runner's own Docker daemon |
 | Why does an image build on an empty runner take its layers from the cache | `image-build.yml`'s `cache-ref` | the cache the last push wrote |
 | How does the next job run an image that was not pushed | `image-build.yml`'s `upload-image`, then its `artifact` output | `image.tar` in that artifact |
@@ -144,9 +149,11 @@ The called jobs run on the caller's runners, against the caller's checkout.
   `docs-deploy.yml` asks for no scope itself. Under `deploy-target: gh-pages`
   it pushes a branch, so that calling job grants `contents: write`. Under
   `artifact` it only reads.
-  `validate-stacks.yml`'s calling job grants `contents: read` and
-  `actions: write`. Its cancel jobs cancel the run once a job fails, and
-  `already-passed` reads earlier runs.
+  `validate-stacks.yml`'s calling job grants `contents: read`,
+  `actions: write` and `id-token: write`. Its cancel jobs cancel the run once
+  a job fails, and `already-passed` reads earlier runs. `save-main-caches`
+  mints the OIDC token it logs in to OpenBao with. GitHub checks that job's
+  permissions at startup even where it skips, so every caller grants it.
   `image-build.yml` asks for no scope, so its job holds what the call grants.
   Its section says which scope a push, a private pull and an OpenBao read each
   need. `delete-run-artifact.yml`'s calling job grants `actions: write`,
@@ -394,11 +401,13 @@ jobs:
     permissions:
       actions: write                 # the cancel jobs; already-passed reads runs
       contents: read
+      id-token: write                # save-main-caches, checked at startup even where it skips
     with:
       stacks: '["go", "docker"]'
       components: '{"go": [{"dir": "api"}, {"dir": "worker"}]}'
       hooks: '["check-yaml", "gofumpt", "golangci-lint"]'
-      runs-on: '["ubuntu-26.04"]'
+      runs-on: '["self-hosted", "private-ci", "daemon-free"]'
+      cache-registry: ${{ vars.HOMELAB_REGISTRY }}   # left out on a GitHub-hosted runner
 ```
 
 Each input is a string, because a called workflow takes no list. So every list
@@ -423,12 +432,68 @@ arrives as JSON.
   checkout still keeps the job's token in `.git/config` for every step.
 - **A component's own `runs-on` replaces the input for that component's
   jobs.** `hooks-runs-on` names the labels for the jobs that start no
-  container: `already-passed`, the hooks job, `added-findings` and each cancel
-  job.
+  container: `already-passed`, the hooks job, `added-findings`,
+  `save-main-caches` and each cancel job.
+- **`cache-registry` restores the main scope's caches into each job.** Each
+  job restores what its tools read: uv for python, Go's build and module
+  caches for go, and pre-commit, uv and the Go caches for the hooks job. A
+  pull request's job reads main's archives and writes none back. A miss runs
+  the job cold. Left empty, as on a GitHub-hosted runner, nothing restores.
+- **`save-main-caches` writes the main scope's archives on main.** It needs no
+  other job, so it still saves where `already-passed` skips the rest. It
+  restores, builds each Go component and compiles its tests, syncs each Python
+  component, installs each hook's environment, and saves. A failed save leaves
+  main's archive as it was and fails nothing.
 - **A repository's custom jobs stay in its own `validate.yml`.** No input
   carries them.
 - **Every Go build runs with `GOFLAGS=-trimpath`**, so a build cache restored
   on another runner finds the same keys.
+
+## `cache-restore` and `cache-save` — one tool's cache directory kept as an archive in an OCI registry
+
+```yaml
+# a job inside one of this repository's workflows
+- uses: actions/checkout@v7
+  with:
+    repository: ${{ job.workflow_repository }}
+    ref: ${{ job.workflow_sha }}
+    path: .reusable-workflows
+    persist-credentials: false
+
+- uses: ./.reusable-workflows/.github/actions/cache-restore
+  with:
+    registry: ${{ inputs.cache-registry }}   # host:port over plain HTTP, or https://
+    scope: main                              # main or release
+    tool: go-build                           # go-build, go-mod, golangci-lint, uv or pre-commit
+```
+
+- **A workflow here checks the actions out at its own commit.** A local action
+  resolves from the workspace, and `job.workflow_sha` keeps the actions at the
+  release the caller pinned.
+- **Each archive is `ci-cache/<repo>/<scope>/<tool>` in the registry**, an OCI
+  image manifest with one zstd tar layer of the directory's contents. A build
+  cache's tag is its scope, and each save rewrites it. A module cache's tag is
+  a hash of the lock files tracked in the caller's checkout, so a new lock
+  starts a new archive.
+- **The restore downloads the layer whole and checks its digest before it
+  unpacks.** The tree unpacks beside `<directory>/<tool>` and renames into
+  place once whole. The tool's variable, such as `GOCACHE`, then points there
+  for the rest of the job. The restore gives up after 180 s.
+- **Every failed restore leaves the tool an empty directory and passes**, so
+  the job runs cold. The pull login is the two files that
+  `CI_CACHE_PULL_USERNAME_FILE` and `CI_CACHE_PULL_PASSWORD_FILE` name. Where
+  either is missing, the registry is read with no login.
+- **The save logs in to OpenBao as `<repo>-ci-cache-<scope>`** through
+  `release/with-openbao-login`, which needs `BAO_ADDR` and the job's
+  `id-token: write`. It pushes each blob the registry lacks, then moves the
+  tag. It gives up after 120 s. A refused login, an empty directory and a link
+  push nothing, and none fails the step.
+- **Each writes one line to the job summary**: a hit, no archive, unreadable,
+  saved, empty or refused, with the size and the seconds it took. The `state`
+  output carries the same word.
+
+`tests/cache-actions-against-zot.sh` runs both scripts against a Zot in
+Docker, with `tests/openbao-stub.py` standing in for OpenBao.
 
 ## `cross-platform.yml` — a library's suite on each operating system and language version it claims
 
