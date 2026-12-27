@@ -237,8 +237,8 @@ where its tool is pinned:
   `image-build.yml`'s setup-buildx-action `driver-opts`, by version and
   digest. The `docker` driver runs the BuildKit inside the runner's daemon.
 - ORAS by the `ORAS_VERSION` of `webapp-deploy.yml`'s `oras` step, which checks
-  the linux amd64 build against the `ORAS_SHA256` beside it. `fixtures.yml`
-  pushes and pulls through it on every branch push.
+  each Linux build against its `ORAS_SHA256_X64` or `ORAS_SHA256_ARM64`.
+  `fixtures.yml` pushes and pulls through it on every branch push.
 
 A pin moves only in a commit here. `fixtures.yml` runs both release workflows
 and `docs-deploy.yml` at their pins before any caller sees them. It does not
