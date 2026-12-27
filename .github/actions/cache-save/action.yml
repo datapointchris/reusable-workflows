@@ -1,0 +1,46 @@
+name: Save a CI cache archive
+description: >-
+  Saves one tool's cache directory for this repository as the scope's archive
+  in an OCI registry, in the shape cache-restore reads:
+  ci-cache/<repo>/<scope>/<tool>:<tag>, one manifest holding one zstd tar
+  layer. The push login comes from OpenBao, as role <repo>-ci-cache-<scope>,
+  which admits only the shared workflow job that writes the scope. The job
+  needs id-token: write. A refused login, a registry that does not answer, an
+  empty directory or a save past 120 s pushes nothing and passes. Each save
+  writes one line to the job's summary.
+
+inputs:
+  registry:
+    description: >-
+      The registry as host:port, read over plain HTTP, or as https://host for
+      a registry behind TLS.
+    required: true
+  scope:
+    description: "main or release: the scope the archive is written to."
+    required: true
+  tool:
+    description: "go-build, go-mod, golangci-lint, uv or pre-commit."
+    required: true
+  directory:
+    description: >-
+      The directory each tool's cache sits in, as <directory>/<tool>, which
+      cache-restore made earlier in the job.
+    required: false
+    default: /ci-cache
+
+outputs:
+  state:
+    description: "saved, empty, refused or unreadable."
+    value: ${{ steps.save.outputs.state }}
+
+runs:
+  using: composite
+  steps:
+    - id: save
+      shell: bash
+      env:
+        CACHE_REGISTRY: ${{ inputs.registry }}
+        CACHE_SCOPE: ${{ inputs.scope }}
+        CACHE_TOOL: ${{ inputs.tool }}
+        CACHE_DIRECTORY: ${{ inputs.directory }}
+      run: bash "$GITHUB_ACTION_PATH/save.sh"

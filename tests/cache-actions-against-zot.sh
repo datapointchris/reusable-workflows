@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# Runs cache-restore's and cache-save's scripts, as each action.yml runs them,
+# against a Zot of the release the homelab registry runs, started in Docker
+# with a pull and a push account, and against tests/openbao-stub.py standing in
+# for OpenBao. fixtures.yml runs it on a hosted runner, and it runs the same on
+# a desk with Docker, Go, jq and zstd.
+#
+# Usage: tests/cache-actions-against-zot.sh round-trip | hanging-registry
+#
+# round-trip saves a Go build cache built from tests/fixtures/validate-stacks/go
+# as the main scope's archive, and restores it into an empty directory. It
+# checks the manifest's shape, which fleet's run pods read, and that OpenBao's
+# refusal of a pull request's identity pushes nothing. hanging-registry points
+# a restore at tests/hanging-registry.py, which never finishes sending the
+# layer, and checks that the restore gives up at its deadline and runs cold.
+set -euo pipefail
+
+tests=$(cd "$(dirname "$0")" && pwd)
+repo_root=$(dirname "$tests")
+actions=$repo_root/.github/actions
+export GITHUB_WORKSPACE=${GITHUB_WORKSPACE:-$repo_root}
+export GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-datapointchris/reusable-workflows}
+repo=${GITHUB_REPOSITORY#*/}
+
+ZOT_IMAGE=ghcr.io/project-zot/zot:v2.1.24@sha256:d8e106547699efc16c0267d7ff29efd7b17d93ecfc8c3b4d76437c2a690d9030
+HTPASSWD_IMAGE=httpd:2.4.72-alpine@sha256:5f1037c652aeef1cba075073b478cccb3427c3926acf939f838f3eba33425b34
+
+work=$(mktemp -d)
+containers=()
+servers=()
+cleanup() {
+  local id
+  for id in "${containers[@]}"; do docker rm -f "$id" >/dev/null 2>&1 || true; done
+  for id in "${servers[@]}"; do kill "$id" 2>/dev/null || true; done
+  chmod -R u+w "$work" 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+failures=0
+check() {
+  local what=$1
+  shift
+  if "$@"; then
+    echo "ok: $what"
+  else
+    echo "::error::$what"
+    failures=$((failures + 1))
+  fi
+}
+
+# action <restore|save> <tool> <root> [VAR=value...] runs one action's script
+# with the environment its action.yml gives it, and sets state to its output.
+# Its GITHUB_ENV, GITHUB_OUTPUT and summary are kept as $work/last.*.
+action() {
+  local verb=$1 tool=$2 root=$3
+  shift 3
+  rm -f "$work/last.env" "$work/last.output" "$work/last.summary"
+  touch "$work/last.env" "$work/last.output" "$work/last.summary"
+  env "$@" CACHE_REGISTRY="$registry" CACHE_SCOPE=main CACHE_TOOL="$tool" CACHE_DIRECTORY="$root" \
+    GITHUB_ENV="$work/last.env" GITHUB_OUTPUT="$work/last.output" GITHUB_STEP_SUMMARY="$work/last.summary" \
+    bash "$actions/cache-$verb/$verb.sh"
+  state=$(sed -n 's/^state=//p' "$work/last.output")
+  sed 's/^/    summary: /' "$work/last.summary"
+}
+
+# wait_for_port <state directory> prints the port a stand-in wrote once it listens.
+wait_for_port() {
+  local _
+  for _ in $(seq 50); do
+    if [ -s "$1/port" ]; then
+      cat "$1/port"
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "::error::the stand-in in $1 wrote no port" >&2
+  return 1
+}
+
+empty_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -z "$(ls -A "$1")" ]; }
+env_names() { grep -qx "$1" "$work/last.env"; }
+is() { [ "$1" = "$2" ]; }
+
+hanging_registry() {
+  mkdir "$work/hanging"
+  python3 "$tests/hanging-registry.py" "$work/hanging" &
+  servers+=($!)
+  registry=127.0.0.1:$(wait_for_port "$work/hanging")
+  local started=$SECONDS elapsed
+  action restore go-build "$work/root"
+  elapsed=$((SECONDS - started))
+  echo "The restore against a registry that hangs ended after $elapsed s."
+  check "the restore from a registry that hangs reports unreadable" is "$state" unreadable
+  check "the restore gave up within 180 s and 200 s, after $elapsed s" test "$elapsed" -ge 175 -a "$elapsed" -le 200
+  check "the job runs cold, in an empty go-build directory" empty_dir "$work/root/go-build"
+  check "GOCACHE names that directory" env_names "GOCACHE=$work/root/go-build"
+  check "no staging directory is left" test -z "$(find "$work/root" -maxdepth 1 -name '.go-build-restore.*')"
+}
+
+round_trip() {
+  local pull=ci-cache-$repo-pull push=ci-cache-$repo-main-push
+  local pull_password push_password
+  pull_password=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
+  push_password=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
+  mkdir -p "$work/zot" "$work/login"
+  {
+    docker run --rm "$HTPASSWD_IMAGE" htpasswd -nbB "$pull" "$pull_password"
+    docker run --rm "$HTPASSWD_IMAGE" htpasswd -nbB "$push" "$push_password"
+  } | grep . >"$work/zot/htpasswd"
+  jq -n --arg pull "$pull" --arg push "$push" --arg pattern "ci-cache/$repo/main/*" '{
+    distSpecVersion: "1.1.1",
+    storage: {rootDirectory: "/var/lib/registry"},
+    http: {address: "0.0.0.0", port: "5000", auth: {htpasswd: {path: "/etc/zot/htpasswd"}},
+      accessControl: {repositories: {($pattern): {policies: [
+        {users: [$push], actions: ["read", "create", "update"]},
+        {users: [$pull], actions: ["read"]}]}}}},
+    log: {level: "warn"}}' >"$work/zot/config.json"
+  chmod 0755 "$work/zot"
+  chmod 0644 "$work/zot/config.json" "$work/zot/htpasswd"
+  containers+=("$(docker run -d -p 127.0.0.1::5000 -v "$work/zot:/etc/zot:ro" "$ZOT_IMAGE")")
+  registry=127.0.0.1:$(docker port "${containers[0]}" 5000/tcp | head -1 | sed 's/.*://')
+  local _
+  for _ in $(seq 100); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://$registry/v2/")" = 401 ] && break
+    sleep 0.2
+  done
+
+  mkdir "$work/openbao"
+  jq -n --arg push "$push" --arg password "$push_password" --arg path "github/data/$repo/ci-cache-main/oci-artifacts" \
+    '{($path): {username: $push, password: $password}}' >"$work/openbao/secrets.json"
+  jq -n --arg role "$repo-ci-cache-main" --arg repository "$GITHUB_REPOSITORY" \
+    '{($role): {repository: $repository, ref: "refs/heads/main"}}' >"$work/openbao/roles.json"
+  python3 "$tests/openbao-stub.py" "$work/openbao" &
+  servers+=($!)
+  local bao
+  bao=http://127.0.0.1:$(wait_for_port "$work/openbao")
+  local openbao=(BAO_ADDR="$bao" ACTIONS_ID_TOKEN_REQUEST_URL="$bao/token?for=cache-save" ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-token)
+  printf '%s' "$pull" >"$work/login/username"
+  printf '%s' "$pull_password" >"$work/login/password"
+  local login=(CI_CACHE_PULL_USERNAME_FILE="$work/login/username" CI_CACHE_PULL_PASSWORD_FILE="$work/login/password")
+  local main_push="{\"repository\": \"$GITHUB_REPOSITORY\", \"ref\": \"refs/heads/main\", \"event_name\": \"push\"}"
+  local pull_request="{\"repository\": \"$GITHUB_REPOSITORY\", \"ref\": \"refs/pull/7/merge\", \"event_name\": \"pull_request\"}"
+
+  # Before any save, as a runner pod finds it: the tool's path is a link into
+  # a cache other jobs share.
+  mkdir -p "$work/root" "$work/shared-go-build"
+  touch "$work/shared-go-build/written-by-another-job"
+  ln -s "$work/shared-go-build" "$work/root/go-build"
+  action restore go-build "$work/root" "${login[@]}"
+  check "a restore before any save finds no archive" is "$state" no-archive
+  check "the link at go-build is replaced by an empty directory of the job's own" empty_dir "$work/root/go-build"
+  check "the shared cache the link led to is untouched" test -f "$work/shared-go-build/written-by-another-job"
+  check "GOCACHE names the job's own directory" env_names "GOCACHE=$work/root/go-build"
+
+  (cd "$repo_root/tests/fixtures/validate-stacks/go" && GOCACHE=$work/root/go-build GOFLAGS=-trimpath go test -run '^$' ./... >/dev/null)
+  check "the build wrote Go's README into the cache" test -f "$work/root/go-build/README"
+
+  echo "$main_push" >"$work/openbao/claims.json"
+  action save go-build "$work/root" "${openbao[@]}"
+  check "a save by a main push's identity is saved" is "$state" saved
+
+  local manifest="$work/manifest.json" digest
+  curl -fsS -u "$pull:$pull_password" -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+    -o "$manifest" "http://$registry/v2/ci-cache/$repo/main/go-build/manifests/main"
+  check "the archive is an OCI image manifest with one zstd tar layer" \
+    is "$(jq -r '[.mediaType, .artifactType, (.layers | length), .layers[0].mediaType] | join(" ")' "$manifest")" \
+    "application/vnd.oci.image.manifest.v1+json application/vnd.ci-cache.archive.v1 1 application/vnd.oci.image.layer.v1.tar+zstd"
+  digest=$(jq -r '.layers[0].digest' "$manifest")
+  curl -fsS -u "$pull:$pull_password" -o "$work/layer" "http://$registry/v2/ci-cache/$repo/main/go-build/blobs/$digest"
+  check "the layer holds Go's README at the archive's root" grep -qx './README' < <(tar --zstd -tf "$work/layer")
+
+  action restore go-build "$work/fresh" "${login[@]}"
+  check "a restore into an empty root is a hit" is "$state" hit
+  check "the restored cache holds every file the saved one held" \
+    diff <(cd "$work/root/go-build" && find . | sort) <(cd "$work/fresh/go-build" && find . | sort)
+
+  # A module cache is tagged by its lock files' hash, and Go writes it read-only.
+  mkdir -p "$work/root/go-mod/cache/download/example.com/m/@v"
+  echo module >"$work/root/go-mod/cache/download/example.com/m/@v/v1.0.0.mod"
+  chmod -R a-w "$work/root/go-mod"
+  action save go-mod "$work/root" "${openbao[@]}"
+  check "a module cache is saved" is "$state" saved
+  check "its tag is the hash of the tracked go.sum files" grep -Eq "ci-cache/$repo/main/go-mod:[0-9a-f]{64}" "$work/last.summary"
+  action restore go-mod "$work/fresh" "${login[@]}"
+  check "the module cache restores under the same tag" is "$state" hit
+  check "GOMODCACHE names it" env_names "GOMODCACHE=$work/fresh/go-mod"
+
+  local before after
+  before=$(curl -sS -u "$pull:$pull_password" -I -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+    "http://$registry/v2/ci-cache/$repo/main/go-build/manifests/main" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p' | tr -d '\r')
+  echo extra >"$work/root/go-build/added-by-a-pull-request"
+  echo "$pull_request" >"$work/openbao/claims.json"
+  action save go-build "$work/root" "${openbao[@]}"
+  check "a pull request's identity is refused its push login" is "$state" refused
+  after=$(curl -sS -u "$pull:$pull_password" -I -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+    "http://$registry/v2/ci-cache/$repo/main/go-build/manifests/main" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p' | tr -d '\r')
+  check "the refused save left main's archive at ${before:7:12}" is "$after" "$before"
+
+  mkdir -p "$work/root/uv"
+  action save uv "$work/root" "${openbao[@]}"
+  check "an empty cache is not pushed" is "$state" empty
+
+  printf 'not-the-password' >"$work/login/password"
+  action restore go-build "$work/wrong-login" "${login[@]}"
+  check "a refused pull login runs cold" is "$state" unreadable
+  check "and leaves an empty directory" empty_dir "$work/wrong-login/go-build"
+}
+
+case ${1:-} in
+  round-trip) round_trip ;;
+  hanging-registry) hanging_registry ;;
+  *)
+    echo "usage: $0 round-trip | hanging-registry" >&2
+    exit 2
+    ;;
+esac
+if [ "$failures" -gt 0 ]; then
+  echo "$failures checks failed"
+  exit 1
+fi
+echo "every check passed"

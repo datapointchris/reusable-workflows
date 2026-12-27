@@ -1,0 +1,54 @@
+name: Restore a CI cache archive
+description: >-
+  Restores one tool's cache archive for this repository from an OCI registry,
+  as cache-save wrote it, and points the tool's variable at it. The archive is
+  ci-cache/<repo>/<scope>/<tool>:<tag>. A build cache's tag is its scope. A
+  module cache's tag is the hash of its tracked lock files. It downloads whole
+  before it unpacks, and unpacks into a staging directory that renames into
+  place once whole. A missing archive, a refused login, a registry that does
+  not answer, or a restore past 180 s leaves the tool an empty directory of its
+  own and passes, so the job runs cold. Each restore writes one line to the
+  job's summary.
+
+inputs:
+  registry:
+    description: >-
+      The registry as host:port, read over plain HTTP, or as https://host for
+      a registry behind TLS.
+    required: true
+  scope:
+    description: >-
+      main or release: whose archive the job reads. Only the job that writes a
+      scope holds its push login.
+    required: true
+  tool:
+    description: >-
+      go-build, go-mod, golangci-lint, uv or pre-commit. Each sets GOCACHE,
+      GOMODCACHE, GOLANGCI_LINT_CACHE, UV_CACHE_DIR or PRE_COMMIT_HOME.
+    required: true
+  directory:
+    description: >-
+      The directory each tool's cache sits in, as <directory>/<tool>. A runner
+      pod mounts /ci-cache for it.
+    required: false
+    default: /ci-cache
+
+outputs:
+  state:
+    description: "hit, no-archive or unreadable."
+    value: ${{ steps.restore.outputs.state }}
+  directory:
+    description: "The tool's cache directory, which its variable now names. Empty where none could be made."
+    value: ${{ steps.restore.outputs.directory }}
+
+runs:
+  using: composite
+  steps:
+    - id: restore
+      shell: bash
+      env:
+        CACHE_REGISTRY: ${{ inputs.registry }}
+        CACHE_SCOPE: ${{ inputs.scope }}
+        CACHE_TOOL: ${{ inputs.tool }}
+        CACHE_DIRECTORY: ${{ inputs.directory }}
+      run: bash "$GITHUB_ACTION_PATH/restore.sh"
