@@ -62,7 +62,9 @@ jobs:
       version: 0.0.0-fixture
 
   # validate-stacks.yml with every stack that runs a job, each against its
-  # fixture. The hooks job sets up go, vue and terraform, and runs two of this
+  # fixture. The swift app and the swift package each run on the macOS image,
+  # and the package runs again on Ubuntu, as forge's caller lists them. The
+  # hooks job sets up go, swift, vue and terraform, and runs two of this
   # repository's own hooks. This workflow names itself as the caller. No pull
   # request runs it, so no earlier run vouches for a tree, and every job runs
   # on main as on a branch. On a hosted runner the restore cannot make
@@ -75,11 +77,14 @@ jobs:
       contents: read
       id-token: write
     with:
-      stacks: '["python", "go", "rust", "vue", "terraform"]'
+      stacks: '["python", "go", "rust", "swift", "vue", "terraform"]'
       components: >-
         {"python": [{"dir": "tests/fixtures/validate-stacks/python", "uv-python": "3.13"}],
         "go": [{"dir": "tests/fixtures/validate-stacks/go"}],
         "rust": [{"dir": "tests/fixtures/validate-stacks/rust"}],
+        "swift": [{"dir": "tests/fixtures/validate-stacks/swift", "runs-on": ["xcode-27"]},
+        {"dir": "tests/fixtures/validate-stacks/swift-package", "runs-on": ["xcode-27"]},
+        {"dir": "tests/fixtures/validate-stacks/swift-package"}],
         "vue": [{"dir": "tests/fixtures/validate-stacks/vue"}],
         "terraform": [{"dir": "tests/fixtures/validate-stacks/terraform"}]}
       hooks: '["check-yaml", "end-of-file-fixer"]'
@@ -101,11 +106,14 @@ jobs:
       contents: read
       id-token: write
     with:
-      stacks: '["python", "go", "rust", "vue", "terraform"]'
+      stacks: '["python", "go", "rust", "swift", "vue", "terraform"]'
       components: >-
         {"python": [{"dir": "tests/fixtures/validate-stacks/python", "uv-python": "3.13"}],
         "go": [{"dir": "tests/fixtures/validate-stacks/go"}],
         "rust": [{"dir": "tests/fixtures/validate-stacks/rust"}],
+        "swift": [{"dir": "tests/fixtures/validate-stacks/swift", "runs-on": ["xcode-27"]},
+        {"dir": "tests/fixtures/validate-stacks/swift-package", "runs-on": ["xcode-27"]},
+        {"dir": "tests/fixtures/validate-stacks/swift-package"}],
         "vue": [{"dir": "tests/fixtures/validate-stacks/vue"}],
         "terraform": [{"dir": "tests/fixtures/validate-stacks/terraform"}]}
       hooks: '["check-yaml", "end-of-file-fixer"]'

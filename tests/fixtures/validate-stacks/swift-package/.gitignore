@@ -1,0 +1,2 @@
+# SwiftPM builds into .build beside Package.swift.
+.build/

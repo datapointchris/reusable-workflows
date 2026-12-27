@@ -1,4 +1,4 @@
-# forge-toolchain: 79
+# forge-toolchain: 80
 name: Validate stacks
 
 # forge renders this file from its CI blocks, the blocks each repository's
@@ -11,11 +11,11 @@ on:
   workflow_call:
     inputs:
       stacks:
-        description: "The repo's stacks as a JSON array, each named by the block category that lints it, among python, go, rust, vue, docker, and terraform. python, go, rust, vue, and terraform each run a job. go, vue, docker, and terraform set themselves up in the hooks job."
+        description: "The repo's stacks as a JSON array, each named by the block category that lints it, among python, go, rust, swift, vue, docker, and terraform. python, go, rust, swift, vue, and terraform each run a job. go, swift, vue, docker, and terraform set themselves up in the hooks job."
         type: string
         required: true
       components:
-        description: "A JSON object keyed by stack. Each value lists that stack's components, each as {\"dir\": \".\", \"runs-on\": [...], \"uv-python\": \"3.13\"}. dir is the component's directory from the repo root, \".\" at the root. runs-on is the component's own labels, in place of the runs-on input. uv-python is a python component's own Python, in place of the uv-python input."
+        description: "A JSON object keyed by stack. Each value lists that stack's components, each as {\"dir\": \".\", \"runs-on\": [...], \"uv-python\": \"3.13\"}. dir is the component's directory from the repo root, \".\" at the root. runs-on is the component's own labels, in place of the runs-on input. uv-python is a python component's own Python, in place of the uv-python input. A component listed twice with different runs-on runs on each, as a swift package runs on macOS and Linux."
         type: string
         required: false
         default: "{}"
@@ -159,7 +159,7 @@ jobs:
           WORKFLOW_FILE: "${{ inputs.caller-workflow-file }}"
           CANCEL_JOBS: "Cancel the run when "
           MAIN_CACHES_JOB: "main-caches"
-          CACHE_KEY_FILES: ${{ !contains(fromJSON(inputs.runs-on), 'self-hosted') && '(^|/)(\.pre-commit-config\.yaml|go\.sum|package-lock\.json|uv\.lock|pyproject\.toml|[^/]*(requirements|constraints)[^/]*\.(txt|in)|[^/]*\.py\.lock)$' || '' }}
+          CACHE_KEY_FILES: ${{ !contains(fromJSON(inputs.runs-on), 'self-hosted') && '(^|/)(\.pre-commit-config\.yaml|go\.sum|package-lock\.json|Package\.resolved|uv\.lock|pyproject\.toml|[^/]*(requirements|constraints)[^/]*\.(txt|in)|[^/]*\.py\.lock)$' || '' }}
         run: |
           passed=false
           unread=()
@@ -751,6 +751,145 @@ jobs:
           -H "Accept: application/vnd.github+json"
           "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
 
+  swift:
+    name: "Swift build and tests${{ matrix.component.dir != '.' && format(' in {0}', matrix.component.dir) || '' }} on ${{ join(matrix.component.runs-on || fromJSON(inputs.runs-on), ', ') }}"
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && !inputs.main-caches-only && (contains(fromJSON(inputs.stacks), 'swift')) }}
+    needs: already-passed
+    runs-on: ${{ matrix.component.runs-on || fromJSON(inputs.runs-on) }}
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        component: ${{ fromJSON(inputs.components).swift }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.component.dir }}
+    steps:
+
+      - name: Check out the commit
+        uses: actions/checkout@v7
+
+      # generated:swift
+      # The swift on PATH, which the swift job's tests and the swift-format
+      # hook call, at the release the declaration pins. On macOS it is the
+      # Swift of the pinned Xcode, selected by path, because the image's
+      # default Xcode moves on GitHub's schedule. On Linux it is swift.org's
+      # archive of the same release for the runner's Ubuntu, checked against
+      # the sha256 the declaration records before it is unpacked. The archive
+      # is about 1.1 GB and downloads in seconds on a hosted runner, so no
+      # cache holds it. The version check holds the Xcode pin and the Swift pin
+      # to one release.
+      - name: Install the pinned Swift
+        run: |
+          swift_version="6.4.4"
+          swift_sha256="4d585ff0964a88f96e9fce4bda9a749b5256533d3353510f6246707099d2db57"
+          xcode_version="27.3"
+          if [ "$RUNNER_OS" = macOS ]; then
+            developer_dir="/Applications/Xcode_${xcode_version}.app/Contents/Developer"
+            if [ ! -d "$developer_dir" ]; then
+              echo "::error::the image holds no Xcode ${xcode_version}"
+              ls -d /Applications/Xcode*
+              exit 1
+            fi
+            echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$developer_dir"
+          else
+            ubuntu="ubuntu$(. /etc/os-release && echo "$VERSION_ID")"
+            archive="swift-${swift_version}-RELEASE-${ubuntu}"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/${archive}.tar.gz" \
+              "https://download.swift.org/swift-${swift_version}-release/${ubuntu//./}/swift-${swift_version}-RELEASE/${archive}.tar.gz"
+            echo "${swift_sha256}  $RUNNER_TEMP/${archive}.tar.gz" | sha256sum -c -
+            mkdir -p "$RUNNER_TEMP/swift"
+            tar -xzf "$RUNNER_TEMP/${archive}.tar.gz" -C "$RUNNER_TEMP/swift" --strip-components=1
+            rm "$RUNNER_TEMP/${archive}.tar.gz"
+            echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/swift/usr/bin:$PATH"
+          fi
+          installed=$(swift --version 2>&1)
+          echo "$installed"
+          if ! grep -qF "Swift version ${swift_version} " <<<"$installed"; then
+            echo "::error::the swift on PATH is not the pinned Swift ${swift_version}"
+            exit 1
+          fi
+          swift format --version
+
+      # An app's directory holds the XcodeGen project.yml its Xcode project is
+      # generated from, and a package's holds Package.swift. An app's job runs
+      # on the macOS image alone. A package's runs there and again on the
+      # hosted Ubuntu image, where its Linux build is tested.
+      #
+      # SwiftPM keeps the packages it clones under .build, and the cache is
+      # keyed on the Package.resolved that pins them. Only those clones are
+      # kept, because a build's products belong to one compiler.
+      - name: Restore the packages SwiftPM clones
+        if: hashFiles(format('{0}/Package.resolved', matrix.component.dir)) != ''
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ matrix.component.dir }}/.build/checkouts
+            ${{ matrix.component.dir }}/.build/repositories
+          key: swiftpm-${{ runner.os }}-${{ hashFiles(format('{0}/Package.resolved', matrix.component.dir)) }}
+
+      # XcodeGen's release zip, checked against the sha256 the declaration
+      # records. It holds the binary beside the setting presets it reads.
+      - name: Install XcodeGen
+        if: hashFiles(format('{0}/project.yml', matrix.component.dir)) != ''
+        run: |
+          xcodegen_version="2.49.1"
+          xcodegen_sha256="85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${xcodegen_version}/xcodegen.zip"
+          echo "${xcodegen_sha256}  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+
+      # An app tests the scheme named as its project, which XcodeGen writes as
+      # <name>.xcodeproj from project.yml's name. It runs on the newest iPhone
+      # simulator that xcodebuild offers for that scheme, because the
+      # simulators an image holds change with its Xcode. A build plugin or a
+      # macro asks for trust before it runs, which CI cannot give, so both
+      # validations are skipped. Package.resolved pins what they come from.
+      - name: Test
+        run: |
+          if [ ! -f project.yml ]; then
+            swift test
+            exit 0
+          fi
+          xcodegen generate --spec project.yml
+          projects=(*.xcodeproj)
+          scheme="${projects[0]%.xcodeproj}"
+          destinations=$(xcodebuild -showdestinations -project "${projects[0]}" -scheme "$scheme")
+          echo "$destinations"
+          simulator=$(echo "$destinations" \
+            | sed -nE 's/.*platform:iOS Simulator,.* id:([0-9A-F-]{36}), OS:([0-9.]+), name:iPhone.*/\2 \1/p' \
+            | sort -t . -k 1,1n -k 2,2n | tail -n 1 | cut -d ' ' -f 2)
+          if [ -z "$simulator" ]; then
+            echo "::error::xcodebuild offers no iPhone simulator for the $scheme scheme"
+            exit 1
+          fi
+          xcodebuild test -project "${projects[0]}" -scheme "$scheme" -destination "id=$simulator" \
+            -skipPackagePluginValidation -skipMacroValidation
+
+  cancel-run-after-swift:
+    name: "Cancel the run when swift fails"
+    if: ${{ failure() && needs.swift.result == 'failure' }}
+    needs: swift
+    runs-on: ${{ fromJSON(inputs.hooks-runs-on || inputs.runs-on) }}
+    timeout-minutes: 2
+    permissions:
+      # The cancel request below is the one call any job makes with it.
+      actions: write
+    steps:
+      - name: Cancel the rest of this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          curl -fsS -X POST
+          -H "Authorization: Bearer $GH_TOKEN"
+          -H "Accept: application/vnd.github+json"
+          "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
+
   vue:
     name: "Vue build and tests${{ matrix.component.dir != '.' && format(' in {0}', matrix.component.dir) || '' }}"
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && !inputs.main-caches-only && (contains(fromJSON(inputs.stacks), 'vue')) }}
@@ -1001,6 +1140,50 @@ jobs:
           go-version-file: "${{ fromJSON(inputs.components).go[0].dir }}/go.mod"
           cache: ${{ !contains(fromJSON(inputs.hooks-runs-on || inputs.runs-on), 'self-hosted') }}
           cache-dependency-path: ${{ format('{0}/go.sum', join(fromJSON(inputs.components).go.*.dir, fromJSON('"/go.sum\n"'))) }}
+
+      # The swift on PATH, which the swift job's tests and the swift-format
+      # hook call, at the release the declaration pins. On macOS it is the
+      # Swift of the pinned Xcode, selected by path, because the image's
+      # default Xcode moves on GitHub's schedule. On Linux it is swift.org's
+      # archive of the same release for the runner's Ubuntu, checked against
+      # the sha256 the declaration records before it is unpacked. The archive
+      # is about 1.1 GB and downloads in seconds on a hosted runner, so no
+      # cache holds it. The version check holds the Xcode pin and the Swift pin
+      # to one release.
+      - name: Install the pinned Swift
+        if: ${{ contains(fromJSON(inputs.stacks), 'swift') }}
+        run: |
+          swift_version="6.4.4"
+          swift_sha256="4d585ff0964a88f96e9fce4bda9a749b5256533d3353510f6246707099d2db57"
+          xcode_version="27.3"
+          if [ "$RUNNER_OS" = macOS ]; then
+            developer_dir="/Applications/Xcode_${xcode_version}.app/Contents/Developer"
+            if [ ! -d "$developer_dir" ]; then
+              echo "::error::the image holds no Xcode ${xcode_version}"
+              ls -d /Applications/Xcode*
+              exit 1
+            fi
+            echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$developer_dir"
+          else
+            ubuntu="ubuntu$(. /etc/os-release && echo "$VERSION_ID")"
+            archive="swift-${swift_version}-RELEASE-${ubuntu}"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/${archive}.tar.gz" \
+              "https://download.swift.org/swift-${swift_version}-release/${ubuntu//./}/swift-${swift_version}-RELEASE/${archive}.tar.gz"
+            echo "${swift_sha256}  $RUNNER_TEMP/${archive}.tar.gz" | sha256sum -c -
+            mkdir -p "$RUNNER_TEMP/swift"
+            tar -xzf "$RUNNER_TEMP/${archive}.tar.gz" -C "$RUNNER_TEMP/swift" --strip-components=1
+            rm "$RUNNER_TEMP/${archive}.tar.gz"
+            echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/swift/usr/bin:$PATH"
+          fi
+          installed=$(swift --version 2>&1)
+          echo "$installed"
+          if ! grep -qF "Swift version ${swift_version} " <<<"$installed"; then
+            echo "::error::the swift on PATH is not the pinned Swift ${swift_version}"
+            exit 1
+          fi
+          swift format --version
 
       # Shared by the vue job and the hooks job, whose vue-eslint, vue-prettier
       # and vue-typecheck hooks run npm scripts in the component.
@@ -1321,7 +1504,7 @@ jobs:
             scope=(--from-ref "$from" --to-ref HEAD)
             while IFS= read -r changed; do
               case "${changed##*/}" in
-                .pre-commit-config.yaml | .nvmrc | validate.yml | .markdownlint.yaml | .editorconfig | .shellcheckrc | .golangci.yml | rustfmt.toml | rust-toolchain.toml | .prettierrc.yaml | .prettierignore | .sqlfluff | \
+                .pre-commit-config.yaml | .nvmrc | validate.yml | .markdownlint.yaml | .editorconfig | .shellcheckrc | .golangci.yml | rustfmt.toml | rust-toolchain.toml | .prettierrc.yaml | .prettierignore | .sqlfluff | .swift-format | \
                   .codespellrc | .tflint.hcl | .rustfmt.toml | .gitleaks.toml | .gitleaksignore | \
                   eslint.config.* | tsconfig*.json | stylua.toml | .stylua.toml | \
                   pyproject.toml | uv.lock | go.mod | go.sum | Cargo.toml | Cargo.lock | \
