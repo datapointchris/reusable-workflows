@@ -44,10 +44,15 @@ on:
         required: false
         default: ""
       cache-registry:
-        description: "The registry holding the repo's CI cache archives, as host:port over plain HTTP, or with https:// for TLS. Each job whose tools keep a cache restores the main scope's archive of it, and warm-main-caches and save-main-caches write those archives on main. Empty restores and saves nothing, as on a hosted runner."
+        description: "The registry holding the repo's CI cache archives, as host:port over plain HTTP, or with https:// for TLS. Each job whose tools keep a cache restores the main scope's archive of it, and a call setting main-caches-only writes those archives on main. Empty restores and saves nothing, as on a hosted runner."
         type: string
         required: false
         default: ""
+      main-caches-only:
+        description: "true runs warm-main-caches and save-main-caches, which fill the main scope's cache archives on main and push them to cache-registry, and no other job. false runs every validation job and neither of those, so a release behind the validation never waits for the caches."
+        type: boolean
+        required: false
+        default: false
       caller-workflow-file:
         description: "The caller's own file name under .github/workflows. A push skips every job only where a pull request's run of that workflow passed the same tree, and only that workflow's own pull request runs cancel each other. A caller whose pull request runs are not these jobs, such as a fixture, names its own file, so no other workflow's run vouches for it."
         type: string
@@ -60,9 +65,10 @@ on:
 
 # A newer push to a pull request cancels its run in progress. A run another
 # workflow calls, such as a release, is keyed to its own run, so nothing
-# cancels it.
+# cancels it. A call for the main scope's caches is grouped apart from the
+# validation beside it.
 concurrency:
-  group: validate-${{ github.event_name == 'pull_request' && contains(github.workflow_ref, format('/.github/workflows/{0}@', inputs.caller-workflow-file)) && github.event.pull_request.number || github.run_id }}
+  group: validate-${{ github.event_name == 'pull_request' && contains(github.workflow_ref, format('/.github/workflows/{0}@', inputs.caller-workflow-file)) && github.event.pull_request.number || github.run_id }}${{ inputs.main-caches-only && '-main-caches' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && contains(github.workflow_ref, format('/.github/workflows/{0}@', inputs.caller-workflow-file)) && github.event.action == 'synchronize' }}
 
 permissions:
@@ -79,7 +85,7 @@ jobs:
 
   already-passed:
     name: "Whether this commit's tree already passed this workflow"
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !inputs.main-caches-only
     runs-on: ${{ fromJSON(inputs.hooks-runs-on || inputs.runs-on) }}
     timeout-minutes: 5
     permissions:
@@ -127,8 +133,10 @@ jobs:
       # title records that merge. A run whose title records none counts for
       # nothing. A run counts only where every job but this one concluded
       # success. A job named with CANCEL_JOBS is left out of that count, because
-      # it runs only once another job fails. A draft's run skips every job and
-      # still concludes success, so that run counts for nothing.
+      # it runs only once another job fails. So is the caller's job named
+      # MAIN_CACHES_JOB, because it runs only on the caller's own push run on
+      # main. A draft's run skips every job and still concludes success, so that
+      # run counts for nothing.
       #
       # Each job is matched by its innermost name. A job of a called workflow
       # is listed under its caller's job, as `validate / <name>`, and one more
@@ -150,6 +158,7 @@ jobs:
           OWN_JOB: "Whether this commit's tree already passed this workflow"
           WORKFLOW_FILE: "${{ inputs.caller-workflow-file }}"
           CANCEL_JOBS: "Cancel the run when "
+          MAIN_CACHES_JOB: "main-caches"
           CACHE_KEY_FILES: ${{ !contains(fromJSON(inputs.runs-on), 'self-hosted') && '(^|/)(\.pre-commit-config\.yaml|go\.sum|package-lock\.json|uv\.lock|pyproject\.toml|[^/]*(requirements|constraints)[^/]*\.(txt|in)|[^/]*\.py\.lock)$' || '' }}
         run: |
           passed=false
@@ -214,7 +223,7 @@ jobs:
               # caller's own never ran on this tree, so it counts against the
               # run, and so does a run where no job passed, as a draft's.
               if ! body=$(api "actions/runs/$run/jobs?per_page=100") ||
-                ! verdict=$(jq -r --arg own "$OWN_JOB" --arg cancel "$CANCEL_JOBS" '[.jobs[] | (.name | split(" / ")) as $path | ($path | last) as $job | select($job != $own and ($job | startswith($cancel) | not)) | {conclusion, called: ($path | length > 1)}] | any(.conclusion == "success") and all(.conclusion == "success" or (.called and .conclusion == "skipped"))' <<<"$body"); then
+                ! verdict=$(jq -r --arg own "$OWN_JOB" --arg cancel "$CANCEL_JOBS" --arg caches "$MAIN_CACHES_JOB" '[.jobs[] | (.name | split(" / ")) as $path | ($path | last) as $job | select($job != $own and ($job | startswith($cancel) | not) and $path != [$caches]) | {conclusion, called: ($path | length > 1)}] | any(.conclusion == "success") and all(.conclusion == "success" or (.called and .conclusion == "skipped"))' <<<"$body"); then
                 unread+=("the jobs of run $run")
                 continue
               fi
@@ -252,7 +261,7 @@ jobs:
 
   python:
     name: "Python tests${{ matrix.component.dir != '.' && format(' in {0}', matrix.component.dir) || '' }}"
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && (contains(fromJSON(inputs.stacks), 'python')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && !inputs.main-caches-only && (contains(fromJSON(inputs.stacks), 'python')) }}
     needs: already-passed
     runs-on: ${{ matrix.component.runs-on || fromJSON(inputs.runs-on) }}
     permissions:
@@ -352,7 +361,7 @@ jobs:
 
   python-floors:
     name: "Python tests at each dependency's declared floor${{ matrix.component.dir != '.' && format(' in {0}', matrix.component.dir) || '' }}"
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && (contains(fromJSON(inputs.stacks), 'python')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && !inputs.main-caches-only && (contains(fromJSON(inputs.stacks), 'python')) }}
     needs: already-passed
     runs-on: ${{ matrix.component.runs-on || fromJSON(inputs.runs-on) }}
     permissions:
@@ -579,7 +588,7 @@ jobs:
 
   go:
     name: "Go tests and vulnerabilities${{ matrix.component.dir != '.' && format(' in {0}', matrix.component.dir) || '' }}"
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && (contains(fromJSON(inputs.stacks), 'go')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && !inputs.main-caches-only && (contains(fromJSON(inputs.stacks), 'go')) }}
     needs: already-passed
     runs-on: ${{ matrix.component.runs-on || fromJSON(inputs.runs-on) }}
     permissions:
@@ -680,7 +689,7 @@ jobs:
 
   rust:
     name: "Rust build, tests and vulnerabilities${{ matrix.component.dir != '.' && format(' in {0}', matrix.component.dir) || '' }}"
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && (contains(fromJSON(inputs.stacks), 'rust')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && !inputs.main-caches-only && (contains(fromJSON(inputs.stacks), 'rust')) }}
     needs: already-passed
     runs-on: ${{ matrix.component.runs-on || fromJSON(inputs.runs-on) }}
     permissions:
@@ -744,7 +753,7 @@ jobs:
 
   vue:
     name: "Vue build and tests${{ matrix.component.dir != '.' && format(' in {0}', matrix.component.dir) || '' }}"
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && (contains(fromJSON(inputs.stacks), 'vue')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && !inputs.main-caches-only && (contains(fromJSON(inputs.stacks), 'vue')) }}
     needs: already-passed
     runs-on: ${{ matrix.component.runs-on || fromJSON(inputs.runs-on) }}
     permissions:
@@ -835,7 +844,7 @@ jobs:
 
   terraform:
     name: "Terraform tests${{ matrix.component.dir != '.' && format(' in {0}', matrix.component.dir) || '' }}"
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && (contains(fromJSON(inputs.stacks), 'terraform')) }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && !inputs.main-caches-only && (contains(fromJSON(inputs.stacks), 'terraform')) }}
     needs: already-passed
     runs-on: ${{ matrix.component.runs-on || fromJSON(inputs.runs-on) }}
     permissions:
@@ -908,7 +917,7 @@ jobs:
 
   hooks:
     name: "Pre-commit hooks"
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && (join(fromJSON(inputs.hooks), '') != '') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && !inputs.main-caches-only && (join(fromJSON(inputs.hooks), '') != '') }}
     needs: already-passed
     runs-on: ${{ fromJSON(inputs.hooks-runs-on || inputs.runs-on) }}
     permissions:
@@ -1450,7 +1459,7 @@ jobs:
 
   added-findings:
     name: "High and critical findings new in this change"
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.already-passed.outputs.passed != 'true' && !inputs.main-caches-only }}
     needs: already-passed
     runs-on: ${{ fromJSON(inputs.hooks-runs-on || inputs.runs-on) }}
     permissions:
@@ -1654,7 +1663,7 @@ jobs:
 
   warm-main-caches:
     name: "Fill the main scope's caches"
-    if: ${{ inputs.cache-registry != '' && github.ref == 'refs/heads/main' }}
+    if: ${{ inputs.main-caches-only && inputs.cache-registry != '' && github.ref == 'refs/heads/main' }}
     runs-on: ${{ fromJSON(inputs.hooks-runs-on || inputs.runs-on) }}
     timeout-minutes: 60
     continue-on-error: true
@@ -1858,7 +1867,7 @@ jobs:
     name: "Save the main scope's caches"
     needs: warm-main-caches
     # It pushes whatever the warm job packed, however that job ended.
-    if: ${{ !cancelled() && inputs.cache-registry != '' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && inputs.main-caches-only && inputs.cache-registry != '' && github.ref == 'refs/heads/main' }}
     runs-on: ${{ fromJSON(inputs.hooks-runs-on || inputs.runs-on) }}
     timeout-minutes: 30
     continue-on-error: true

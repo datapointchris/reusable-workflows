@@ -126,7 +126,7 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a docs run push nothing to GitHub Pages | the gh-pages step's notice | the commit `gh-pages` last published |
 | Which checks does this repository's CI run | `validate-stacks.yml` | `stacks`, `components` and `hooks` from the caller's `validate.yml` |
 | Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the caller's passed runs on that tree, found by `caller-workflow-file` |
-| How does a self-hosted job start from main's caches | `validate-stacks.yml`'s `cache-registry` | the main scope's archives, which only `warm-main-caches` and `save-main-caches` write |
+| How does a self-hosted job start from main's caches | `validate-stacks.yml`'s `cache-registry` | the main scope's archives, which only a call setting `main-caches-only` writes |
 | Why did a job run cold | the restore's line in the job summary | the archive's manifest and layer in the registry |
 | How does an image build on a runner that refuses a privileged container | `image-build.yml` on the `docker` driver | the runner's own Docker daemon |
 | Why does an image build on an empty runner take its layers from the cache | `image-build.yml`'s `cache-ref` | the cache the last push wrote |
@@ -389,6 +389,8 @@ name: CI
 run-name: ${{ github.event_name == 'pull_request' && format('{0} (tests {1})', github.event.pull_request.title, github.sha) || '' }}
 
 on:
+  push:
+    branches: [main]                 # only this push run fills main's caches
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:                     # a release calls it as its gate
@@ -398,6 +400,8 @@ permissions:
 
 jobs:
   validate:
+    # The release validates main, so this workflow's own push run skips it.
+    if: ${{ !(github.event_name == 'push' && contains(github.workflow_ref, '/.github/workflows/validate.yml@')) }}
     uses: datapointchris/reusable-workflows/.github/workflows/validate-stacks.yml@v1
     permissions:
       actions: write                 # the cancel jobs; already-passed reads runs
@@ -409,10 +413,27 @@ jobs:
       hooks: '["check-yaml", "gofumpt", "golangci-lint"]'
       runs-on: '["self-hosted", "private-ci", "daemon-free"]'
       cache-registry: ${{ vars.HOMELAB_REGISTRY }}   # left out on a GitHub-hosted runner
+
+  # Only this workflow's own push run on main calls for the caches, so a
+  # release calling this workflow never waits for them.
+  main-caches:
+    if: ${{ github.event_name == 'push' && contains(github.workflow_ref, '/.github/workflows/validate.yml@') && github.ref == 'refs/heads/main' }}
+    uses: datapointchris/reusable-workflows/.github/workflows/validate-stacks.yml@v1
+    permissions:
+      actions: write
+      contents: read
+      id-token: write
+    with:
+      stacks: '["go", "docker"]'
+      components: '{"go": [{"dir": "api"}, {"dir": "worker"}]}'
+      hooks: '["check-yaml", "gofumpt", "golangci-lint"]'
+      runs-on: '["self-hosted", "private-ci", "daemon-free"]'
+      cache-registry: ${{ vars.HOMELAB_REGISTRY }}
+      main-caches-only: true
 ```
 
-Each input is a string, because a called workflow takes no list. So every list
-arrives as JSON.
+Each input but `main-caches-only` is a string, because a called workflow takes
+no list. So every list arrives as JSON.
 
 - **`caller-workflow-file` names the caller's own file, `validate.yml` by
   default.** The concurrency group and `already-passed` both find the caller's
@@ -442,8 +463,13 @@ arrives as JSON.
   pull request's job reads main's archives and writes none back. A miss runs
   the job cold. Left empty, as on a GitHub-hosted runner, nothing restores.
 - **`warm-main-caches` and `save-main-caches` write the main scope's archives
-  on main.** The warm job needs no other job, so it still runs where
-  `already-passed` skips the rest. It restores, builds each Go component and
+  on main, in a call that sets `main-caches-only`.** Every other job skips
+  that call, and neither of those runs in any other call. So a release behind
+  the validation never waits for the caches. The caller makes the call from a
+  job of its own, only on its own push run on main. `already-passed` leaves
+  that job out of a pull request's run, where it skips. The call takes a
+  concurrency group of its own, so it never waits for the validation beside
+  it. The warm job restores, builds each Go component and
   compiles its tests, syncs each Python component, installs each hook's
   environment, and packs each archive as a run artifact. A component that
   fails leaves the next to fill its part. It holds `contents: read` alone,

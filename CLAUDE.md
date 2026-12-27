@@ -17,8 +17,9 @@ README says what each one does and what a caller writes.
   blocks.
 - `.github/workflows/fixtures.yml` runs both release workflows against
   `tests/fixtures/`, and the Go one's `stage: build`. It calls
-  `validate-stacks.yml` once with every stack that has a job, against
-  `tests/fixtures/validate-stacks/`. It passes `caller-workflow-file:
+  `validate-stacks.yml` with every stack that has a job, against
+  `tests/fixtures/validate-stacks/`, and again with `main-caches-only`, which
+  runs the warm and save jobs alone on main. It passes `caller-workflow-file:
   fixtures.yml`, so this repository's own `validate.yml` runs never vouch for
   those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
   on each buildx driver, pushing to a fixture package on ghcr.io, which it
