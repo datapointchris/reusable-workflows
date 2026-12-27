@@ -530,14 +530,15 @@ no list. So every list arrives as JSON.
   `Go tests and vulnerabilities in api`.
 - **docker runs no job.** In the hooks job, it installs Docker Compose for the
   hooks that parse compose files.
-- **A swift component runs on the macOS image its own `runs-on` names.** An
-  app's directory holds an XcodeGen `project.yml`. Its job generates the Xcode
-  project and runs `xcodebuild test` on the scheme named as the project, on
-  the newest iPhone simulator the Xcode offers. A package's directory holds
-  `Package.swift`, and its job runs `swift test`. The caller lists a package
-  twice, once with the macOS `runs-on` and once without, so it is tested on
-  macOS and on the `runs-on` input's Ubuntu. Each swift job's name ends with
-  its runner. In the hooks job, swift installs swift.org's Swift for the
+- **A swift component runs on its own `runs-on`, or on the `runs-on` input
+  where it names none.** An app's directory holds an XcodeGen `project.yml`.
+  Its job generates the Xcode project and runs `xcodebuild test` on the scheme
+  named as the project, on an iPhone simulator of the newest iOS the Xcode
+  offers. XcodeGen and xcodebuild run on macOS alone, so an app's component
+  names a macOS `runs-on`. A package's directory holds `Package.swift`, and
+  its job runs `swift test`. A package listed twice, once with a macOS
+  `runs-on` and once without, is tested on both. Each swift job's name ends
+  with its runner. In the hooks job, swift installs swift.org's Swift for the
   swift-format hook.
 - **The hooks job runs every hook in one step**, each in a log group of its
   own. A failed hook gets an annotation naming it. The tflint hooks run in a
@@ -918,11 +919,13 @@ download_release_asset uv.tar.gz \
   outage there slows the job and does not fail it.
 
 `validate-stacks.yml`'s downloads take the same form, from forge's blocks.
-`fixtures.yml`'s `release-downloads` job runs every such step on an `X64` and
-an `ARM64` runner. It refuses each github.com release URL and serves the
-assets from a stand-in mirror. It passes over a step that runs on macOS alone,
-as the swift job's XcodeGen install does. The hosted macOS image names no
-mirror.
+`fixtures.yml`'s `release-downloads` job runs every step that downloads a
+github.com release on an `X64` and an `ARM64` runner. It refuses each
+github.com release URL and serves the assets from a stand-in mirror. It passes
+over a step that runs on macOS alone, as the swift job's XcodeGen install does.
+The hosted macOS image names no mirror. Its check reads github.com release URLs
+alone. So a download from another host, as the swift setup's swift.org archive
+is, goes unchecked there.
 
 ## A failed release is finished by re-running it
 
