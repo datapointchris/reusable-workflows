@@ -1,4 +1,4 @@
-# forge-toolchain: 80
+# forge-toolchain: 81
 name: Validate stacks
 
 # forge renders this file from its CI blocks, the blocks each repository's
