@@ -1,0 +1,501 @@
+name: go-release-assets
+
+# Builds a Go program for each target, archives each build, and publishes the
+# archives with checksums.txt as the GitHub release for a tag the caller worked
+# out. A prefixed stream such as cli/v1.2.3, which go-semantic-release cannot
+# cut, releases through this. The release is created as a draft, takes every
+# asset, and is published last, which is when GitHub creates its tag. So a
+# build or upload that fails leaves no tag, and the caller's next run cuts the
+# same version again.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: >-
+          The tag to publish at the run's commit, such as cli/v1.2.3 or
+          v1.2.3. The version is the part after its last slash, and each
+          binary reports it. Publishing creates the tag where origin lacks it.
+        type: string
+        required: true
+      name:
+        description: >-
+          The program's name. Each target's archive is
+          <name>_<version without its v>_<os>_<arch>.tar.gz, with the binaries
+          at its root, the shape a self-updater matches. Where packages holds
+          one package, its binary is <name>.
+        type: string
+        required: true
+      directory:
+        description: The directory holding go.mod, from the repository root.
+        type: string
+        default: .
+      packages:
+        description: >-
+          The main packages to build, as a JSON list of paths relative to
+          directory. One package's binary takes name. Several each take their
+          path's last element, and each target's archive holds them all.
+        type: string
+        default: '["."]'
+      targets:
+        description: The platforms to build, as a JSON list of GOOS/GOARCH pairs.
+        type: string
+        default: '["linux/amd64","linux/arm64","darwin/amd64","darwin/arm64"]'
+      version-variable:
+        description: >-
+          The string variable the linker sets to the version with -X, such as
+          github.com/<owner>/<repo>/cli/internal/cli.version.
+        type: string
+        default: main.version
+      ldflags:
+        description: >-
+          More linker flags, after -s -w and the version's -X, such as another
+          -X <variable>=<value>.
+        type: string
+        default: ""
+      previous:
+        description: >-
+          The stream's tag before this one. The release notes list the commits
+          since it and link the comparison. Empty lists every commit, as on a
+          first release.
+        type: string
+        default: ""
+      notes-paths:
+        description: >-
+          The paths whose commits the release notes list, separated by spaces.
+          Empty takes directory.
+        type: string
+        default: ""
+      latest:
+        description: >-
+          Mark the release Latest where its tag is the newest of its stream. A
+          repository publishing two streams marks Latest on the one its
+          updater reads, and passes false for the other.
+        type: boolean
+        default: true
+      runs-on:
+        description: >-
+          A Linux runner, as JSON: '"ubuntu-26.04"', or
+          '["self-hosted","<label>"]' for a pool.
+        type: string
+        default: '"ubuntu-26.04"'
+      cache-registry:
+        description: >-
+          The registry holding the repository's CI cache archives, as
+          host:port, from a repository variable. Each build restores the
+          release scope's Go build cache from it, and on main the
+          save-release-caches job writes that cache back. Empty restores and
+          saves none, as on a GitHub-hosted runner, which reaches no such
+          registry.
+        type: string
+        default: ""
+    outputs:
+      artifact:
+        description: >-
+          The artifact holding every archive, which the caller hands to
+          delete-run-artifact.yml once this call is done.
+        value: ${{ jobs.publish.outputs.artifact }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    env:
+      TARGETS: ${{ format('[{0}]', toJSON(matrix.target)) }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # A local action loads only when its step runs, so a call with no cache
+      # registry never reads one. Checked out at this workflow's own commit,
+      # the actions move with the workflow that calls them.
+      - &checkout-cache-actions
+        name: Check out the cache actions at this workflow's commit
+        if: inputs.cache-registry != ''
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .reusable-workflows
+          persist-credentials: false
+
+      # Release scope alone, which only save-release-caches writes. A pull
+      # request job could plant a compile output in any other cache, and Go
+      # links every GOCACHE entry it finds.
+      - &restore-release-caches
+        name: Restore the release scope's Go build cache
+        if: inputs.cache-registry != ''
+        uses: ./.reusable-workflows/.github/actions/cache-restore
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: release
+          tool: go-build
+
+      # No Actions cache, because an entry another run wrote could reach the
+      # release.
+      - &setup-go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ inputs.directory }}/go.mod
+          cache: false
+
+      # CGO off, so a binary runs on a machine without the build host's libc.
+      # -trimpath keeps the build host's paths out of it. The archive names
+      # its OS and Go arch as words between underscores, which is how a
+      # self-updater matches an asset to a machine.
+      - &build
+        name: Build and archive each target
+        id: build
+        working-directory: ${{ inputs.directory }}
+        env:
+          TAG: ${{ inputs.tag }}
+          NAME: ${{ inputs.name }}
+          PACKAGES: ${{ inputs.packages }}
+          VERSION_VARIABLE: ${{ inputs.version-variable }}
+          EXTRA_LDFLAGS: ${{ inputs.ldflags }}
+          DIST: ${{ runner.temp }}/go-release-assets
+          CGO_ENABLED: "0"
+        run: |
+          version=${TAG##*/}
+          if [[ ! $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag is '${TAG}', whose part after its last slash is no vX.Y.Z version"
+            exit 1
+          fi
+          mapfile -t packages < <(jq -r '.[]' <<<"$PACKAGES")
+          mapfile -t targets < <(jq -r '.[]' <<<"$TARGETS")
+          if [ "${#packages[@]}" -eq 0 ] || [ "${#targets[@]}" -eq 0 ]; then
+            echo "::error::packages is ${PACKAGES} and targets ${TARGETS}, and each needs at least one entry"
+            exit 1
+          fi
+          mkdir -p "$DIST"
+          for target in "${targets[@]}"; do
+            if [[ ! $target =~ ^[a-z0-9]+/[a-z0-9]+$ ]]; then
+              echo "::error::target '${target}' is no GOOS/GOARCH pair"
+              exit 1
+            fi
+            goos=${target%/*}
+            goarch=${target#*/}
+            staging=$(mktemp -d)
+            binaries=()
+            for package in "${packages[@]}"; do
+              binary=$NAME
+              if [ "${#packages[@]}" -gt 1 ]; then
+                binary=${package##*/}
+                if [ -z "$binary" ] || [ "$binary" = . ] || [ "$binary" = .. ]; then
+                  echo "::error::package '${package}' has no last path element to name its binary, and several packages each take theirs"
+                  exit 1
+                fi
+              fi
+              [ "$goos" != windows ] || binary+=.exe
+              GOOS=$goos GOARCH=$goarch go build -trimpath \
+                -ldflags "-s -w -X ${VERSION_VARIABLE}=${version} ${EXTRA_LDFLAGS}" \
+                -o "${staging}/${binary}" "$package"
+              binaries+=("$binary")
+            done
+            archive="${NAME}_${version#v}_${goos}_${goarch}.tar.gz"
+            tar -czf "${DIST}/${archive}" -C "$staging" "${binaries[@]}"
+            rm -r "$staging"
+            echo "built ${archive}: ${binaries[*]}"
+            if [ "${#targets[@]}" -eq 1 ]; then
+              echo "artifact=go-release-assets-${NAME}.${goos}-${goarch}" >>"$GITHUB_OUTPUT"
+            fi
+          done
+
+      # Publish merges these into one artifact and deletes them.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.artifact }}
+          path: ${{ runner.temp }}/go-release-assets/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    # Bounded, because the retries below are bounded, and an outage should
+    # fail the job here rather than at Actions' six-hour default.
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      artifact: go-release-assets-${{ inputs.name }}
+    steps:
+      # One artifact, so the caller deletes the run's copy with one call. A
+      # re-run of this job alone finds no target's artifact left to merge, and
+      # a re-run of every job may find the merged one already there. Either
+      # way the merge fails, and the download takes the merged artifact an
+      # earlier attempt kept, built from the same commit. Where no attempt
+      # merged, the download fails the job.
+      - name: Merge each target's archive into one artifact
+        continue-on-error: true
+        uses: actions/upload-artifact/merge@v7
+        with:
+          name: go-release-assets-${{ inputs.name }}
+          pattern: go-release-assets-${{ inputs.name }}.*
+          delete-merged: true
+          retention-days: 1
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: go-release-assets-${{ inputs.name }}
+          path: ${{ runner.temp }}/go-release-assets
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # `--` rather than `./*`, because sha256sum echoes its argument and the
+      # asset is named `name`, not `./name`.
+      - name: Check every target built, and write checksums.txt
+        env:
+          TAG: ${{ inputs.tag }}
+          NAME: ${{ inputs.name }}
+          TARGETS: ${{ inputs.targets }}
+          DIST: ${{ runner.temp }}/go-release-assets
+        run: |
+          version=${TAG##*/}
+          status=0
+          while read -r target; do
+            archive="${NAME}_${version#v}_${target%/*}_${target#*/}.tar.gz"
+            if [ ! -f "${DIST}/${archive}" ]; then
+              echo "::error::the build kept no ${archive}"
+              status=1
+            fi
+          done < <(jq -r '.[]' <<<"$TARGETS")
+          [ "$status" = 0 ] || exit 1
+          cd "$DIST"
+          sha256sum -- *.tar.gz >checksums.txt
+          cat checksums.txt
+
+      # Not GitHub's generated notes, which list merged pull requests, and in
+      # a repository of several streams would list every stream's.
+      - name: Write the release notes
+        env:
+          TAG: ${{ inputs.tag }}
+          PREVIOUS: ${{ inputs.previous }}
+          PATHS: ${{ inputs.notes-paths || inputs.directory }}
+        run: |
+          read -ra paths <<<"$PATHS"
+          {
+            echo '## Changes'
+            echo
+            git log --no-merges --pretty='- %s (%h)' "${PREVIOUS:+${PREVIOUS}..}HEAD" -- "${paths[@]}"
+            if [ -n "$PREVIOUS" ]; then
+              echo
+              echo "**Full changelog**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREVIOUS}...${TAG}"
+            fi
+          } >"$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      # The caller's concurrency group holds a newer push's run until this
+      # one ends. So this run publishes its own commit, and the newer run
+      # works out its version from this release.
+      #
+      # GitHub refuses GITHUB_TOKEN a tag at a commit whose workflow files
+      # differ from the branch's, because the token holds no workflows
+      # permission. Where a push since changed one, the newer run releases
+      # these commits instead, and so does it where this commit is off the
+      # branch.
+      #
+      # A tag of the stream at this commit is an earlier attempt's, and no
+      # newer run publishes its release, so this run goes on. A tag of the
+      # stream past this commit is a newer push's, and that release holds
+      # these commits already.
+      - name: Leave the release to a newer push where this commit cannot take it
+        id: tip
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          version=${TAG##*/}
+          stream="${TAG%"$version"}v[0-9]*.[0-9]*.[0-9]*"
+          tip=$(git ls-remote origin "$GITHUB_REF")
+          tip=${tip%%[[:space:]]*}
+          if [ -z "$tip" ]; then
+            echo "::error::origin has no ${GITHUB_REF} to release from"
+            exit 1
+          fi
+          [ "$tip" != "$GITHUB_SHA" ] || exit 0
+          [ -z "$(git tag --points-at "$GITHUB_SHA" --list "$stream")" ] || exit 0
+          git fetch --quiet --no-tags origin "$tip"
+          newer=$(git tag --contains "$GITHUB_SHA" --merged "$tip" --sort=version:refname --list "$stream" | sed -n 1p)
+          if [ -n "$newer" ]; then
+            why="and ${newer} already holds these commits"
+          elif git merge-base --is-ancestor "$GITHUB_SHA" "$tip" &&
+            git diff --quiet "$GITHUB_SHA" "$tip" -- .github/workflows; then
+            echo "::notice::${GITHUB_REF} is at ${tip}, past ${GITHUB_SHA}, with the same workflow files, so this run releases its own commit"
+            exit 0
+          else
+            why="and a workflow file changed since or this commit is off the branch, so the run for a later push releases these commits"
+          fi
+          echo "::notice::${GITHUB_REF} is at ${tip}, past ${GITHUB_SHA}, ${why}"
+          echo "superseded=true" >>"$GITHUB_OUTPUT"
+
+      # Each attempt first reads what GitHub holds for the tag, because GitHub
+      # can answer 5xx after doing part of the work. A published release takes
+      # any asset it lacks, which ends the step. A draft an earlier attempt
+      # left is deleted with its assets. Otherwise the attempt creates a
+      # draft, uploads every asset to it, and publishes it, which creates the
+      # tag at this run's commit. Four attempts, 15, 30 and 60 s apart. curl
+      # never sends the draft's POST again itself, because a POST GitHub took
+      # before its 5xx would leave a second draft.
+      #
+      # make_latest is true only where no release tag of the stream outranks
+      # this one, because a re-run can come after a newer release.
+      - name: Publish the release with every asset
+        id: publish
+        if: steps.tip.outputs.superseded != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          LATEST: ${{ inputs.latest }}
+          DIST: ${{ runner.temp }}/go-release-assets
+        run: |
+          api="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}"
+          auth=(-H "Authorization: Bearer ${GH_TOKEN}" -H 'Accept: application/vnd.github+json')
+          uri() { jq -rn --arg value "$1" '$value | @uri'; }
+
+          version=${TAG##*/}
+          prefix=${TAG%"$version"}
+          core=${version%%+*}
+          prerelease=false
+          make_latest=false
+          if [[ $core == *-* ]]; then
+            prerelease=true
+          elif [ "$LATEST" = true ]; then
+            newest=$({ git tag --list "${prefix}v*"; echo "$TAG"; } |
+              awk -v prefix="$prefix" 'prefix == "" || index($0, prefix) == 1 { print substr($0, length(prefix) + 1) }' |
+              awk '/^v[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?$/ { sub(/\+.*/, ""); print }' |
+              sort -V | tail -n 1)
+            if [ "$newest" = "$core" ]; then
+              make_latest=true
+            fi
+          fi
+
+          release=$(mktemp)
+          # Uploads each asset the release in $release lacks.
+          upload_missing() {
+            local upload_url file name
+            upload_url=$(jq -r '.upload_url | sub("\\{.*$"; "")' "$release")
+            for file in "$DIST"/*; do
+              name=${file##*/}
+              if jq -e --arg name "$name" 'any(.assets[]; .name == $name and .state == "uploaded")' "$release" >/dev/null; then
+                continue
+              fi
+              curl -fsS --retry 5 --retry-delay 20 -o /dev/null "${auth[@]}" \
+                -H 'Content-Type: application/octet-stream' --data-binary "@${file}" \
+                "${upload_url}?name=$(uri "$name")" || return 1
+              echo "uploaded ${name}"
+            done
+          }
+
+          attempt_publish() {
+            local status id draft
+            status=$(curl -sS --retry 5 --retry-delay 20 -o "$release" -w '%{http_code}' "${auth[@]}" \
+              "${api}/releases/tags/$(uri "$TAG")") || return 1
+            case $status in
+              200)
+                echo "the release for ${TAG} is published"
+                upload_missing
+                return
+                ;;
+              404) ;;
+              *)
+                echo "::warning::looking up the release for ${TAG} returned HTTP ${status}"
+                return 1
+                ;;
+            esac
+
+            curl -fsS --retry 5 --retry-delay 20 -o "$release" "${auth[@]}" "${api}/releases?per_page=100" || return 1
+            while read -r draft; do
+              echo "deleting the draft ${draft} an earlier attempt left for ${TAG}"
+              curl -fsS --retry 5 --retry-delay 20 -o /dev/null -X DELETE "${auth[@]}" "${api}/releases/${draft}" || return 1
+            done < <(jq -r --arg tag "$TAG" '.[] | select(.draft and .tag_name == $tag) | .id' "$release")
+
+            jq -n --arg tag "$TAG" --arg target "$GITHUB_SHA" --argjson prerelease "$prerelease" \
+              --rawfile body "$RUNNER_TEMP/release-notes.md" \
+              '{tag_name: $tag, target_commitish: $target, name: $tag, body: $body, draft: true,
+                prerelease: $prerelease}' |
+              curl -fsS -o "$release" "${auth[@]}" --data-binary @- "${api}/releases" || return 1
+            id=$(jq -r .id "$release")
+            upload_missing || return 1
+            jq -n --arg make_latest "$make_latest" '{draft: false, make_latest: $make_latest}' |
+              curl -fsS --retry 5 --retry-delay 20 -o "$release" -X PATCH "${auth[@]}" --data-binary @- \
+                "${api}/releases/${id}" || return 1
+            echo "published $(jq -r .html_url "$release")"
+          }
+
+          attempts=4
+          delay=15
+          for attempt in $(seq 1 "$attempts"); do
+            if [ "$attempt" -gt 1 ]; then
+              sleep "$delay"
+              delay=$((delay * 2))
+            fi
+            if attempt_publish; then
+              exit 0
+            fi
+            echo "::warning::attempt ${attempt} of ${attempts} to publish ${TAG} failed"
+          done
+          echo "::error::GitHub refused all ${attempts} attempts to publish ${TAG}"
+          exit 1
+
+      # A program waiting on this commit finds the job by this step's name,
+      # and reads the plain line from its log. A person reads the notice on
+      # the run's page. The name and the prefix stay as they are, because
+      # those readers match them. The caller's own job says where no version
+      # was due, because this call is skipped then.
+      - name: Say what the release did
+        id: outcome
+        env:
+          TAG: ${{ inputs.tag }}
+          SUPERSEDED: ${{ steps.tip.outputs.superseded }}
+        run: |
+          outcome="published ${TAG}"
+          if [ "$SUPERSEDED" = true ]; then
+            outcome="left to a newer push"
+          fi
+          echo "release-outcome: ${outcome}"
+          echo "::notice::release-outcome: ${outcome}"
+
+  # Release scope's only writer, and the only job here that holds id-token:
+  # write, which the save's OpenBao login takes. It builds every target into
+  # the restored cache, then saves it, so a build job's pod, which ends with
+  # the job, never writes the scope. It runs beside publish, which does not
+  # wait on it.
+  save-release-caches:
+    needs: build
+    if: inputs.cache-registry != '' && github.ref == 'refs/heads/main'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TARGETS: ${{ inputs.targets }}
+    steps:
+      - *checkout
+      - *checkout-cache-actions
+      - *restore-release-caches
+      - *setup-go
+      - *build
+
+      - name: Save the release scope's Go build cache
+        uses: ./.reusable-workflows/.github/actions/cache-save
+        with:
+          registry: ${{ inputs.cache-registry }}
+          scope: release
+          tool: go-build
