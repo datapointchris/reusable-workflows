@@ -64,6 +64,8 @@ jobs:
   # validate-stacks.yml with every stack that runs a job, each against its
   # fixture. The swift app and one swift package entry name a macOS runs-on.
   # A second package entry names none, so it runs on the runs-on input. The
+  # package declares iOS, so its macOS entry also builds it for the iOS
+  # Simulator, which compiles the code under #if os(iOS). The
   # hooks job sets up go, swift, vue and terraform, and runs two of this
   # repository's own hooks. This workflow names itself as the caller. No pull
   # request runs it, so no earlier run vouches for a tree, and every job runs
