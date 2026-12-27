@@ -9,9 +9,11 @@
 # tool's path, such as one into a node's shared cache, is removed first,
 # because a rename refuses a directory over a link.
 #
-# Every failure leaves the tool a directory of its own with nothing in it, so
-# the job runs cold and nothing it writes reaches another job's cache. None
-# fails the step. The restore stops once DEADLINE_SECONDS have passed since it
+# Every failure leaves the tool a directory of the job's own and fails no step.
+# A link at the tool's path goes, and the directory is made where it is
+# missing. One already there holds only what this job wrote, so it keeps that,
+# and otherwise the job runs cold. Nothing the job writes reaches another
+# job's cache. The restore stops once DEADLINE_SECONDS have passed since it
 # started, counting the download and the unpack together.
 #
 # The pull login is the two files CI_CACHE_PULL_USERNAME_FILE and
@@ -29,13 +31,10 @@ if ! variable=$(cache_variable "$tool"); then
   echo "::error::tool is '$tool', where the cache actions restore $CACHE_KNOWN_TOOLS"
   exit 2
 fi
-case $scope in
-  main | release) ;;
-  *)
-    echo "::error::scope is '$scope', where an archive is in the main or the release scope"
-    exit 2
-    ;;
-esac
+if ! cache_scope "$scope"; then
+  echo "::error::scope is '$scope', which names no scope, such as main or release"
+  exit 2
+fi
 if [ -z "$CACHE_REGISTRY" ]; then
   echo "::error::registry is empty, so there is no archive to restore"
   exit 2
@@ -143,8 +142,12 @@ downloaded=$((SECONDS - started))
 started=$SECONDS
 mkdir "$staging/tree"
 remaining
-if ! timeout "$left" tar --zstd -xf "$staging/archive" -C "$staging/tree" 2>"$staging/tar.err"; then
-  finish unreadable "$reference did not unpack within the restore's $DEADLINE_SECONDS s: $(head -c 300 "$staging/tar.err" | tr '\n' ' ')"
+timeout "$left" tar --zstd -xf "$staging/archive" -C "$staging/tree" 2>"$staging/tar.err"
+code=$?
+if [ "$code" -eq 124 ]; then
+  finish unreadable "$reference did not unpack within the restore's $DEADLINE_SECONDS s."
+elif [ "$code" -ne 0 ]; then
+  finish unreadable "$reference did not unpack: $(head -c 300 "$staging/tar.err" | tr '\n' ' ')"
 fi
 rm -f "$staging/archive"
 if [ "$tool" = go-build ] && [ ! -f "$staging/tree/README" ]; then

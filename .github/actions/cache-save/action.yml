@@ -5,15 +5,15 @@ description: >-
   ci-cache/<repo>/<scope>/<tool>:<tag>, one manifest holding one zstd tar
   layer. The push login comes from OpenBao, as role <repo>-ci-cache-<scope>,
   which admits only the shared workflow job that writes the scope. The job
-  needs id-token: write. A refused login, a registry that does not answer, an
-  empty directory or a save past 120 s pushes nothing and passes. Each save
-  writes one line to the job's summary.
+  that pushes needs id-token: write. A refused login, a registry that does not
+  answer, an empty directory or a stage past 120 s pushes nothing and passes.
+  Each save writes one line to the job's summary.
 
 inputs:
   registry:
     description: >-
       The registry as host:port, read over plain HTTP, or as https://host for
-      a registry behind TLS.
+      a registry behind TLS. A pack stage reads no registry.
     required: true
   scope:
     description: "main or release: the scope the archive is written to."
@@ -27,15 +27,34 @@ inputs:
       cache-restore made earlier in the job.
     required: false
     default: /ci-cache
+  stage:
+    description: >-
+      Empty packs and pushes in one step. pack packs the archive and uploads
+      it as one of this run's artifacts, in the job whose tools filled the
+      cache and which holds no id-token. push downloads that artifact, pushes
+      it and deletes it, in a job that holds id-token: write and actions:
+      write and runs none of the repository's code.
+    required: false
+    default: ""
 
 outputs:
   state:
-    description: "saved, empty, refused or unreadable."
+    description: "packed, saved, empty, refused or unreadable."
     value: ${{ steps.save.outputs.state }}
 
 runs:
   using: composite
   steps:
+    # A run holding no such artifact fails the download, and the save then
+    # finds no packed archive and says so.
+    - name: Download the packed archive
+      if: inputs.stage == 'push'
+      continue-on-error: true
+      uses: actions/download-artifact@v8
+      with:
+        name: ci-cache-${{ inputs.scope }}-${{ inputs.tool }}
+        path: ${{ inputs.directory }}/packed-archives/${{ inputs.tool }}
+
     - id: save
       shell: bash
       env:
@@ -43,4 +62,28 @@ runs:
         CACHE_SCOPE: ${{ inputs.scope }}
         CACHE_TOOL: ${{ inputs.tool }}
         CACHE_DIRECTORY: ${{ inputs.directory }}
+        CACHE_STAGE: ${{ inputs.stage }}
       run: bash "$GITHUB_ACTION_PATH/save.sh"
+
+    # The archive is zstd already, so the upload stores it as it is. A re-run
+    # of the job replaces its earlier attempt's copy. A failed upload leaves
+    # the push nothing to push, and the job's other saves go on.
+    - name: Upload the packed archive for the push
+      if: inputs.stage == 'pack' && steps.save.outputs.state == 'packed'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ci-cache-${{ inputs.scope }}-${{ inputs.tool }}
+        path: ${{ inputs.directory }}/packed-archives/${{ inputs.tool }}
+        compression-level: 0
+        retention-days: 1
+        overwrite: true
+        if-no-files-found: error
+
+    - name: Delete the packed archive from the run
+      if: inputs.stage == 'push' && steps.save.outputs.state != 'empty'
+      shell: bash
+      env:
+        CACHE_ARTIFACT: ci-cache-${{ inputs.scope }}-${{ inputs.tool }}
+        GH_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/delete-packed-artifact.sh"

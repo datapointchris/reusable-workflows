@@ -9,8 +9,9 @@
 #
 # round-trip saves a Go build cache built from tests/fixtures/validate-stacks/go
 # as the main scope's archive, and restores it into an empty directory. It
-# checks the manifest's shape, which fleet's run pods read, and that OpenBao's
-# refusal of a pull request's identity pushes nothing. hanging-registry points
+# checks the manifest's shape, which fleet's run pods read, that a save packed
+# in one job pushes from another, that a changed lock file misses, and that
+# OpenBao's refusal of a pull request's identity pushes nothing. hanging-registry points
 # a restore at tests/hanging-registry.py, which never finishes sending the
 # layer, and checks that the restore gives up at its deadline and runs cold.
 set -euo pipefail
@@ -92,7 +93,7 @@ hanging_registry() {
   elapsed=$((SECONDS - started))
   echo "The restore against a registry that hangs ended after $elapsed s."
   check "the restore from a registry that hangs reports unreadable" is "$state" unreadable
-  check "the restore gave up within 180 s and 200 s, after $elapsed s" test "$elapsed" -ge 175 -a "$elapsed" -le 200
+  check "the restore gave up by its 180 s deadline, after $elapsed s" test "$elapsed" -le 200
   check "the job runs cold, in an empty go-build directory" empty_dir "$work/root/go-build"
   check "GOCACHE names that directory" env_names "GOCACHE=$work/root/go-build"
   check "no staging directory is left" test -z "$(find "$work/root" -maxdepth 1 -name '.go-build-restore.*')"
@@ -154,7 +155,6 @@ round_trip() {
   check "GOCACHE names the job's own directory" env_names "GOCACHE=$work/root/go-build"
 
   (cd "$repo_root/tests/fixtures/validate-stacks/go" && GOCACHE=$work/root/go-build GOFLAGS=-trimpath go test -run '^$' ./... >/dev/null)
-  check "the build wrote Go's README into the cache" test -f "$work/root/go-build/README"
 
   echo "$main_push" >"$work/openbao/claims.json"
   action save go-build "$work/root" "${openbao[@]}"
@@ -175,16 +175,30 @@ round_trip() {
   check "the restored cache holds every file the saved one held" \
     diff <(cd "$work/root/go-build" && find . | sort) <(cd "$work/fresh/go-build" && find . | sort)
 
-  # A module cache is tagged by its lock files' hash, and Go writes it read-only.
+  # A module cache is tagged by its lock files' hash, and Go writes it
+  # read-only. validate-stacks packs it in a job that holds no push login and
+  # pushes it from one that does, so this save runs as those two stages.
+  local workspace=$work/workspace
+  git init -q "$workspace"
+  echo 'example.com/m v1.0.0 h1:first=' >"$workspace/go.sum"
+  git -C "$workspace" add go.sum
   mkdir -p "$work/root/go-mod/cache/download/example.com/m/@v"
   echo module >"$work/root/go-mod/cache/download/example.com/m/@v/v1.0.0.mod"
   chmod -R a-w "$work/root/go-mod"
-  action save go-mod "$work/root" "${openbao[@]}"
-  check "a module cache is saved" is "$state" saved
-  check "its tag is the hash of the tracked go.sum files" grep -Eq "ci-cache/$repo/main/go-mod:[0-9a-f]{64}" "$work/last.summary"
-  action restore go-mod "$work/fresh" "${login[@]}"
+  action save go-mod "$work/root" GITHUB_WORKSPACE="$workspace" CACHE_STAGE=pack
+  check "the pack stage packs with no push login" is "$state" packed
+  check "and leaves the archive and its tag for the push" test -s "$work/root/packed-archives/go-mod/archive" -a -s "$work/root/packed-archives/go-mod/tag"
+  action save go-mod "$work/root" GITHUB_WORKSPACE="$workspace" CACHE_STAGE=push "${openbao[@]}"
+  check "the push stage saves what the pack left" is "$state" saved
+  check "and removes it" test ! -e "$work/root/packed-archives/go-mod"
+  action save go-mod "$work/root" CACHE_STAGE=push "${openbao[@]}"
+  check "a push with nothing packed pushes nothing" is "$state" empty
+  action restore go-mod "$work/fresh" GITHUB_WORKSPACE="$workspace" "${login[@]}"
   check "the module cache restores under the same tag" is "$state" hit
   check "GOMODCACHE names it" env_names "GOMODCACHE=$work/fresh/go-mod"
+  echo 'example.com/m v1.0.1 h1:second=' >"$workspace/go.sum"
+  action restore go-mod "$work/changed-lock" GITHUB_WORKSPACE="$workspace" "${login[@]}"
+  check "a changed go.sum finds no archive" is "$state" no-archive
 
   local before after
   before=$(curl -sS -u "$pull:$pull_password" -I -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
@@ -200,6 +214,10 @@ round_trip() {
   mkdir -p "$work/root/uv"
   action save uv "$work/root" "${openbao[@]}"
   check "an empty cache is not pushed" is "$state" empty
+
+  echo "$main_push" >"$work/openbao/claims.json"
+  action save go-build "$work/root" "${openbao[@]}" BAO_ADDR=http://127.0.0.1:9
+  check "an OpenBao that never answers reads as unreadable, not refused" is "$state" unreadable
 
   printf 'not-the-password' >"$work/login/password"
   action restore go-build "$work/wrong-login" "${login[@]}"

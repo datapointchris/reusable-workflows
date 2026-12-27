@@ -66,6 +66,30 @@ cache_tag() {
   ) | sha256sum | cut -d' ' -f1
 }
 
+# cache_scope <scope> fails for a word that cannot name a scope. homelab's
+# host-deploys/ci_cache_scopes.py owns the scopes, and Zot and OpenBao refuse
+# one it does not list, so this checks only that the word can sit in a path.
+cache_scope() {
+  [[ $1 =~ ^[a-z][a-z0-9-]*$ ]]
+}
+
+# cache_push_login <scope> prints the OpenBao role a save of the scope logs in
+# as, then the secret holding its push login, one per line. homelab's
+# host-deploys/ci_cache_scopes.py and openbao_configuration.github_cache_role
+# own both names, so a change to either changes this.
+cache_push_login() {
+  local repo=${GITHUB_REPOSITORY#*/}
+  echo "${repo,,}-ci-cache-$1"
+  echo "github/data/${repo,,}/ci-cache-$1/oci-artifacts"
+}
+
+# cache_packed_directory <root> <tool> prints where a save's pack stage leaves
+# the archive and its tag, for its push stage to read. The name is no tool's,
+# so it sits beside the tools' directories.
+cache_packed_directory() {
+  echo "$1/packed-archives/$2"
+}
+
 # cache_repository <scope> <tool> prints the archive's repository. OCI names
 # are lowercase, so the repo's name is too.
 cache_repository() {
@@ -101,7 +125,7 @@ cache_remove_tree() {
 cache_report() {
   local verb=$1 tool=$2 scope=$3 state=$4 detail=$5 level=notice
   case $state in
-    hit | saved) level='' ;;
+    hit | saved | packed) level='' ;;
     unreadable | refused) level=warning ;;
   esac
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
