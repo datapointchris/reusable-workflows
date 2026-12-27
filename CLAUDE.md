@@ -42,8 +42,14 @@ README says what each one does and what a caller writes.
   `.github/actions/cache-archives.bash`. A workflow here runs them from a
   checkout of this repository at `job.workflow_sha`, because a local action
   resolves from the workspace. The save logs in through
-  `release/with-openbao-login`, so the checkout keeps that path too.
-  `fixtures.yml` runs both scripts through
+  `release/with-openbao-login`, so the checkout keeps that path too. Its
+  `stage` input splits a save into a pack and a push in two jobs, handing the
+  archive on as a run artifact through `actions/upload-artifact` and
+  `actions/download-artifact`. The action pins both by major tag, as this
+  repository pins every `actions/*` action. The scope's role and secret names
+  are homelab's, in `host-deploys/ci_cache_scopes.py`, and
+  `cache_push_login` is their one copy here. `fixtures.yml` runs both
+  scripts through
   `tests/cache-actions-against-zot.sh` against a Zot in Docker and
   `tests/openbao-stub.py`. A job calling a reusable workflow can run no
   service container, so those jobs run the scripts themselves.

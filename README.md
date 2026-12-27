@@ -126,7 +126,7 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did a docs run push nothing to GitHub Pages | the gh-pages step's notice | the commit `gh-pages` last published |
 | Which checks does this repository's CI run | `validate-stacks.yml` | `stacks`, `components` and `hooks` from the caller's `validate.yml` |
 | Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the caller's passed runs on that tree, found by `caller-workflow-file` |
-| How does a self-hosted job start from main's caches | `validate-stacks.yml`'s `cache-registry` | the main scope's archives, which only `save-main-caches` writes |
+| How does a self-hosted job start from main's caches | `validate-stacks.yml`'s `cache-registry` | the main scope's archives, which only `warm-main-caches` and `save-main-caches` write |
 | Why did a job run cold | the restore's line in the job summary | the archive's manifest and layer in the registry |
 | How does an image build on a runner that refuses a privileged container | `image-build.yml` on the `docker` driver | the runner's own Docker daemon |
 | Why does an image build on an empty runner take its layers from the cache | `image-build.yml`'s `cache-ref` | the cache the last push wrote |
@@ -152,8 +152,9 @@ The called jobs run on the caller's runners, against the caller's checkout.
   `validate-stacks.yml`'s calling job grants `contents: read`,
   `actions: write` and `id-token: write`. Its cancel jobs cancel the run once
   a job fails, and `already-passed` reads earlier runs. `save-main-caches`
-  mints the OIDC token it logs in to OpenBao with. GitHub checks that job's
-  permissions at startup even where it skips, so every caller grants it.
+  mints the OIDC token it logs in to OpenBao with, and deletes the artifacts
+  it pushed. GitHub checks that job's permissions at startup even where it
+  skips, so every caller grants it.
   `image-build.yml` asks for no scope, so its job holds what the call grants.
   Its section says which scope a push, a private pull and an OpenBao read each
   need. `delete-run-artifact.yml`'s calling job grants `actions: write`,
@@ -433,17 +434,24 @@ arrives as JSON.
 - **A component's own `runs-on` replaces the input for that component's
   jobs.** `hooks-runs-on` names the labels for the jobs that start no
   container: `already-passed`, the hooks job, `added-findings`,
-  `save-main-caches` and each cancel job.
-- **`cache-registry` restores the main scope's caches into each job.** Each
-  job restores what its tools read: uv for python, Go's build and module
-  caches for go, and pre-commit, uv and the Go caches for the hooks job. A
+  `warm-main-caches`, `save-main-caches` and each cancel job.
+- **`cache-registry` restores the main scope's caches into each job whose
+  tools keep one.** Each job restores what its tools read: uv for python,
+  Go's build and module caches for go, and pre-commit, uv and the Go caches
+  for the hooks job. A
   pull request's job reads main's archives and writes none back. A miss runs
   the job cold. Left empty, as on a GitHub-hosted runner, nothing restores.
-- **`save-main-caches` writes the main scope's archives on main.** It needs no
-  other job, so it still saves where `already-passed` skips the rest. It
-  restores, builds each Go component and compiles its tests, syncs each Python
-  component, installs each hook's environment, and saves. A failed save leaves
-  main's archive as it was and fails nothing.
+- **`warm-main-caches` and `save-main-caches` write the main scope's archives
+  on main.** The warm job needs no other job, so it still runs where
+  `already-passed` skips the rest. It restores, builds each Go component and
+  compiles its tests, syncs each Python component, installs each hook's
+  environment, and packs each archive as a run artifact. A component that
+  fails leaves the next to fill its part. It holds `contents: read` alone,
+  because it runs the repository's dependencies and hooks. The save job then
+  checks out only the cache actions, pushes each artifact and deletes it. It
+  alone holds `id-token: write`, because any step of a job can mint the token
+  that job holds. A failed save leaves main's archive as it was and fails
+  nothing.
 - **A repository's custom jobs stay in its own `validate.yml`.** No input
   carries them.
 - **Every Go build runs with `GOFLAGS=-trimpath`**, so a build cache restored
@@ -479,8 +487,10 @@ arrives as JSON.
   unpacks.** The tree unpacks beside `<directory>/<tool>` and renames into
   place once whole. The tool's variable, such as `GOCACHE`, then points there
   for the rest of the job. The restore gives up after 180 s.
-- **Every failed restore leaves the tool an empty directory and passes**, so
-  the job runs cold. The pull login is the two files that
+- **Every failed restore leaves the tool a directory of the job's own and
+  passes**, so the job runs cold. A link at the tool's path is removed, and
+  the directory is made where it is missing. A directory already there keeps
+  what the job wrote in it. The pull login is the two files that
   `CI_CACHE_PULL_USERNAME_FILE` and `CI_CACHE_PULL_PASSWORD_FILE` name. Where
   either is missing, the registry is read with no login.
 - **The save logs in to OpenBao as `<repo>-ci-cache-<scope>`** through
@@ -488,9 +498,14 @@ arrives as JSON.
   `id-token: write`. It pushes each blob the registry lacks, then moves the
   tag. It gives up after 120 s. A refused login, an empty directory and a link
   push nothing, and none fails the step.
+- **`stage: pack` and `stage: push` split a save across two jobs**, so the job
+  that runs the tools filling a cache never holds the push login. The pack
+  uploads the archive as a run artifact with one day's retention. The push
+  downloads it, pushes it and deletes it, so its job needs `actions: write`.
+  Left empty, one step packs and pushes.
 - **Each writes one line to the job summary**: a hit, no archive, unreadable,
-  saved, empty or refused, with the size and the seconds it took. The `state`
-  output carries the same word.
+  packed, saved, empty or refused. A hit, a pack or a save also gives the size
+  and the seconds it took. The `state` output carries the same word.
 
 `tests/cache-actions-against-zot.sh` runs both scripts against a Zot in
 Docker, with `tests/openbao-stub.py` standing in for OpenBao.

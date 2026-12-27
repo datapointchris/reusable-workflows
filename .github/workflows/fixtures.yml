@@ -65,9 +65,11 @@ jobs:
   # fixture. The hooks job sets up go, vue and terraform, and runs two of this
   # repository's own hooks. This workflow names itself as the caller. No pull
   # request runs it, so no earlier run vouches for a tree, and every job runs
-  # on main as on a branch. The cache registry reaches nothing, so each job
-  # checks the cache actions out and restores cold. On main, save-main-caches
-  # runs, and its refused saves leave the run green.
+  # on main as on a branch. On a hosted runner the restore cannot make
+  # /ci-cache, so each job runs cold without asking the registry. On main,
+  # warm-main-caches packs nothing and save-main-caches pushes nothing, and
+  # the run stays green. cache-actions-round-trip covers the registry and
+  # OpenBao.
   validate-stacks:
     uses: ./.github/workflows/validate-stacks.yml
     permissions:
