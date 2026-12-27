@@ -93,6 +93,24 @@ jobs:
       cache-registry: "127.0.0.1:9"
       caller-workflow-file: fixtures.yml
 
+  # Every step in these workflows that downloads a release asset, run on each
+  # runner architecture. A stand-in serves as the runner's mirror, and a curl on
+  # PATH refuses each github.com release URL. So a step passes only where the
+  # mirror served each asset it fetched, as its architecture's build.
+  # tests/release-downloads-through-mirror.sh says what each step must show.
+  release-downloads:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run each release download through a stand-in mirror
+        run: tests/release-downloads-through-mirror.sh
+
   # The same call asking for the main scope's caches alone, as a private
   # repository's validate.yml makes it on its own push run on main. Every
   # validation job skips it. On a branch, warm-main-caches and

@@ -230,17 +230,36 @@ jobs:
         with:
           persist-credentials: false
 
-      # Pinned by version and by the SHA-256 its release publishes for the
-      # linux asset. A bump edits both.
+      # Pinned by version and by the SHA-256 its release publishes for each
+      # linux asset. A bump edits all three. The download reads the runner's
+      # release mirror first where DOWNLOAD_MIRROR names one, and github.com
+      # where it names none or the mirror fails.
       - name: Install ORAS
         id: oras
         env:
           ORAS_VERSION: 1.4.0
-          ORAS_SHA256: d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
+          ORAS_SHA256_X64: d8e1dce2fd8ce996f1d901845b688eb0cf505a6082897606f053825bb47935d1
+          ORAS_SHA256_ARM64: 0791fc200831563e498638d30e8ee8aac20ad1da2610760120fe3f770e12a8a4
         run: |
-          curl -fsSL --retry 5 --retry-delay 20 -o "$RUNNER_TEMP/oras.tar.gz" \
-            "https://github.com/oras-project/oras/releases/download/v$ORAS_VERSION/oras_${ORAS_VERSION}_linux_amd64.tar.gz"
-          echo "$ORAS_SHA256  $RUNNER_TEMP/oras.tar.gz" | sha256sum -c --quiet -
+          download_release_asset() {
+            if [ -n "${DOWNLOAD_MIRROR:-}" ] &&
+              curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$DOWNLOAD_MIRROR/${2#https://}"; then
+              return
+            fi
+            curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$2"
+          }
+
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64 sha256=$ORAS_SHA256_X64 ;;
+            ARM64) arch=arm64 sha256=$ORAS_SHA256_ARM64 ;;
+            *)
+              echo "::error::no ORAS build is pinned for runner architecture ${RUNNER_ARCH}"
+              exit 1
+              ;;
+          esac
+          download_release_asset "$RUNNER_TEMP/oras.tar.gz" \
+            "https://github.com/oras-project/oras/releases/download/v$ORAS_VERSION/oras_${ORAS_VERSION}_linux_${arch}.tar.gz"
+          echo "$sha256  $RUNNER_TEMP/oras.tar.gz" | sha256sum -c --quiet -
           mkdir -p "$RUNNER_TEMP/bin"
           tar -xzf "$RUNNER_TEMP/oras.tar.gz" -C "$RUNNER_TEMP/bin" oras
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
