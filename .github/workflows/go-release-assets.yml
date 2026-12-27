@@ -234,12 +234,24 @@ jobs:
     outputs:
       artifact: go-release-assets-${{ inputs.name }}
     steps:
+      # Before the merge, because the artifact service can miss an artifact
+      # for a second or two after this job finalizes it
+      # (actions/download-artifact#505). Each target's artifact was finalized
+      # by its build job. The pattern also matches the merged artifact, which
+      # is all that a re-run of this job alone finds. It holds the same
+      # archives from the same commit. Where neither is left, the check below
+      # names each missing archive.
+      - name: Download each target's archive
+        uses: actions/download-artifact@v8
+        with:
+          pattern: go-release-assets-${{ inputs.name }}{,.*}
+          path: ${{ runner.temp }}/go-release-assets
+          merge-multiple: true
+
       # One artifact, so the caller deletes the run's copy with one call. A
       # re-run of this job alone finds no target's artifact left to merge, and
       # a re-run of every job may find the merged one already there. Either
-      # way the merge fails, and the download takes the merged artifact an
-      # earlier attempt kept, built from the same commit. Where no attempt
-      # merged, the download fails the job.
+      # way the merge fails, and the archives downloaded above still publish.
       - name: Merge each target's archive into one artifact
         continue-on-error: true
         uses: actions/upload-artifact/merge@v7
@@ -248,11 +260,6 @@ jobs:
           pattern: go-release-assets-${{ inputs.name }}.*
           delete-merged: true
           retention-days: 1
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: go-release-assets-${{ inputs.name }}
-          path: ${{ runner.temp }}/go-release-assets
 
       - uses: actions/checkout@v7
         with:
