@@ -50,10 +50,14 @@ README says what each one does and what a caller writes.
   `tests/release-mirror-stub.py` stands in for the runner's `DOWNLOAD_MIRROR`,
   and a `curl` on PATH refuses each github.com release URL. A step passes where
   the mirror served every asset it fetched, as its architecture's build. So a
-  new `run` step that downloads past the mirror, or names one architecture,
-  fails that job. A `uses:` step is never run there, so an action that
+  new `run` step that downloads a github.com release past the mirror, or names
+  one architecture, fails that job. A download from another host is outside
+  its check, as the swift setup's swift.org archive is. A `uses:` step is never run there, so an action that
   downloads a pinned release itself, as goreleaser-action does, passes it
-  unseen. Each such tool is downloaded by a `run` step instead.
+  unseen. Each such tool is downloaded by a `run` step instead. A step whose
+  `if:` names `runner.os == 'macOS'` is passed over with a notice, as the
+  swift job's XcodeGen install is. It runs on the hosted macOS image alone,
+  which names no mirror, and a Linux runner cannot run what it installs.
 - forge's tests cover `validate-stacks.yml`'s `already-passed` step against
   recorded API payloads, so this repository holds no bats suite for it.
 - `.github/actions/cache-restore` and `cache-save` are composite actions that
