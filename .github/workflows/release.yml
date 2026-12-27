@@ -18,15 +18,17 @@ jobs:
   validate:
     uses: ./.github/workflows/validate.yml
     permissions:
+      id-token: write
       actions: write
       contents: read
 
   # actions: write is for validate-stacks.yml's fixture, whose cancel jobs
   # cancel the run once a job fails, and for delete-run-artifact.yml's, which
   # deletes what staged-build kept. packages: write is for the image-build
-  # fixtures, which push to and prune their package on ghcr.io. id-token:
-  # write is for go-release-assets.yml's save-release-caches job, which
-  # GitHub checks at startup though its fixture skips on main.
+  # and webapp-deploy fixtures, which push to and prune their packages on
+  # ghcr.io. id-token: write is for go-release-assets.yml's
+  # save-release-caches job, which GitHub checks at startup though its fixture
+  # skips on main.
   fixtures:
     needs: validate
     uses: ./.github/workflows/fixtures.yml

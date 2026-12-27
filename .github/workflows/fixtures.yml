@@ -65,12 +65,15 @@ jobs:
   # fixture. The hooks job sets up go, vue and terraform, and runs two of this
   # repository's own hooks. This workflow names itself as the caller. No pull
   # request runs it, so no earlier run vouches for a tree, and every job runs
-  # on main as on a branch.
+  # on main as on a branch. On a hosted runner the restore cannot make
+  # /ci-cache, so each job runs cold without asking the registry.
+  # cache-actions-round-trip covers the registry and OpenBao.
   validate-stacks:
     uses: ./.github/workflows/validate-stacks.yml
     permissions:
       actions: write
       contents: read
+      id-token: write
     with:
       stacks: '["python", "go", "rust", "vue", "terraform"]'
       components: >-
@@ -82,7 +85,66 @@ jobs:
       hooks: '["check-yaml", "end-of-file-fixer"]'
       uv-python: "3.13"
       runs-on: '["ubuntu-26.04"]'
+      cache-registry: "127.0.0.1:9"
       caller-workflow-file: fixtures.yml
+
+  # The same call asking for the main scope's caches alone, as a private
+  # repository's validate.yml makes it on its own push run on main. Every
+  # validation job skips it. On a branch, warm-main-caches and
+  # save-main-caches skip too, because only main writes the main scope. On
+  # main, the warm job builds every fixture and packs nothing, the save job
+  # pushes nothing, and the run stays green.
+  validate-stacks-main-caches:
+    uses: ./.github/workflows/validate-stacks.yml
+    permissions:
+      actions: write
+      contents: read
+      id-token: write
+    with:
+      stacks: '["python", "go", "rust", "vue", "terraform"]'
+      components: >-
+        {"python": [{"dir": "tests/fixtures/validate-stacks/python", "uv-python": "3.13"}],
+        "go": [{"dir": "tests/fixtures/validate-stacks/go"}],
+        "rust": [{"dir": "tests/fixtures/validate-stacks/rust"}],
+        "vue": [{"dir": "tests/fixtures/validate-stacks/vue"}],
+        "terraform": [{"dir": "tests/fixtures/validate-stacks/terraform"}]}
+      hooks: '["check-yaml", "end-of-file-fixer"]'
+      uv-python: "3.13"
+      runs-on: '["ubuntu-26.04"]'
+      cache-registry: "127.0.0.1:9"
+      caller-workflow-file: fixtures.yml
+      main-caches-only: true
+
+  # cache-restore's and cache-save's scripts against a Zot in Docker, with
+  # tests/openbao-stub.py standing in for OpenBao. A job that calls a reusable
+  # workflow can run no service container, so these run the scripts
+  # themselves. The round trip saves the main scope's Go caches with a push
+  # identity, restores them into an empty directory, and has a pull request's
+  # identity refused.
+  cache-actions-round-trip:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tests/fixtures/validate-stacks/go/go.mod
+          cache: false
+
+      - name: Save and restore the main scope's archives through Zot
+        run: tests/cache-actions-against-zot.sh round-trip
+
+  # A registry that sends a layer's first KiB and then nothing. The restore
+  # gives up at its 180 s and the job runs cold.
+  cache-restore-from-a-hanging-registry:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore from a registry that never finishes sending the layer
+        run: tests/cache-actions-against-zot.sh hanging-registry
 
   # noop and dry skip both finish steps. The bats suite answers their requests
   # from a stub that accepts any body. This job sends them to GitHub itself, on
@@ -183,6 +245,63 @@ jobs:
             exit 1
           fi
           echo "the run holds none of ${ARTIFACT}'s artifacts"
+
+  # Each stack of cross-platform.yml against a project of its own, and each
+  # runner kind at least once. macOS runs on the bash stack alone: a hosted
+  # macOS runner can queue long enough that a run is canceled, and this
+  # workflow gates every release here.
+  cross-platform-go:
+    uses: ./.github/workflows/cross-platform.yml
+    with:
+      stack: go
+      directory: tests/fixtures/cross-platform/go
+      os: '["ubuntu-26.04","windows-latest"]'
+      targets: linux/arm64 darwin/arm64 windows/amd64
+
+  cross-platform-python:
+    uses: ./.github/workflows/cross-platform.yml
+    with:
+      stack: python
+      directory: tests/fixtures/cross-platform/python
+      os: '["ubuntu-26.04","windows-latest"]'
+      core-modules: crossplatform_fixture
+      extras-modules: crossplatform_fixture.toml_output
+
+  cross-platform-bash:
+    uses: ./.github/workflows/cross-platform.yml
+    with:
+      stack: bash
+      directory: tests/fixtures/cross-platform/bash
+      os: '["ubuntu-26.04","macos-latest"]'
+
+  # The calling job grants only contents: read, as every artifact caller does,
+  # so a job asking for more fails here first.
+  docs-deploy:
+    uses: ./.github/workflows/docs-deploy.yml
+    with:
+      deploy-target: artifact
+      directory: tests/fixtures/docs
+
+  # The fixture's one page builds to index.html at the site's root. An upload
+  # missing it means site-path and the build's output directory differ.
+  docs-deploy-site:
+    needs: docs-deploy
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: ${{ runner.temp }}/site
+
+      - name: Check the site artifact holds the fixture's index.html
+        env:
+          SITE: ${{ runner.temp }}/site
+        run: |
+          if [ ! -f "${SITE}/index.html" ]; then
+            echo "::error::the site artifact holds no index.html"
+            ls -la "$SITE"
+            exit 1
+          fi
 
   # delete-run-artifact.yml on what staged-build kept, once its last reader
   # passed. On a branch that reader is finish-against-github. On main that job
@@ -446,3 +565,142 @@ jobs:
             gh api -X DELETE "$versions/$id"
           done
           echo "Deleted $(wc -w <<< "$old") versions created before $cutoff"
+
+  # webapp-deploy.yml's deploy mode pins tests/fixtures/webapp's compose file
+  # to the image webapp-deploy-image pushes, once by digest and once by tag,
+  # and pushes the render as a deploy directory. A second call renders it
+  # again and finds those bytes already published. webapp-deploy-check then
+  # renders the expected file on its own and compares.
+  #
+  # A job that calls a workflow takes no service container, so the image and
+  # the deploy directory go to ghcr.io, the registry a GitHub-hosted caller
+  # uses. Each is tagged with this run's id and attempt, so no other run reads
+  # them, and a re-run's image, with its new digest, meets no published
+  # version. tests/webapp-redeploy.bats covers the redeploy mode, against
+  # stubs a called job could not reach.
+  webapp-deploy-image:
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      # The digest comes from the push itself. ghcr.io answered "not found" for
+      # the tag 0.5 seconds after its push landed, in fixtures run 51879887328
+      # on 2026-12-26, so a read straight after the push is not proof of it.
+      - name: Push a one-file image for the deploy directory to pin
+        id: push
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}/webapp-deploy-fixture
+          TAG: ${{ github.run_id }}-${{ github.run_attempt }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          context=$(mktemp -d)
+          echo "$TAG" > "$context/tag"
+          printf 'FROM scratch\nCOPY tag /\n' | docker build --quiet --push --provenance=false \
+            --metadata-file "$RUNNER_TEMP/webapp-deploy-image.json" --tag "$IMAGE:$TAG" --file - "$context"
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/webapp-deploy-image.json")
+          echo "Pushed $IMAGE:$TAG as $digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  webapp-deploy-push:
+    needs: webapp-deploy-image
+    uses: ./.github/workflows/webapp-deploy.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      mode: deploy
+      deploy-directory: ghcr.io/${{ github.repository }}/webapp-deploy-fixture/deploy
+      version: ${{ github.run_id }}-${{ github.run_attempt }}
+      compose-file: tests/fixtures/webapp/docker-compose.yml
+      images: |
+        webapp-fixture-api=ghcr.io/${{ github.repository }}/webapp-deploy-fixture@${{ needs.webapp-deploy-image.outputs.digest }}
+        ghcr.io/example/webapp-fixture-web:latest=ghcr.io/${{ github.repository }}/webapp-deploy-fixture:${{ github.run_id }}-${{ github.run_attempt }}
+
+  webapp-deploy-repush:
+    needs: [webapp-deploy-image, webapp-deploy-push]
+    uses: ./.github/workflows/webapp-deploy.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      mode: deploy
+      deploy-directory: ghcr.io/${{ github.repository }}/webapp-deploy-fixture/deploy
+      version: ${{ github.run_id }}-${{ github.run_attempt }}
+      compose-file: tests/fixtures/webapp/docker-compose.yml
+      images: |
+        webapp-fixture-api=ghcr.io/${{ github.repository }}/webapp-deploy-fixture@${{ needs.webapp-deploy-image.outputs.digest }}
+        ghcr.io/example/webapp-fixture-web:latest=ghcr.io/${{ github.repository }}/webapp-deploy-fixture:${{ github.run_id }}-${{ github.run_attempt }}
+
+  webapp-deploy-check:
+    needs: [webapp-deploy-image, webapp-deploy-push, webapp-deploy-repush]
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check both calls published one render, with each pin in place
+        env:
+          DEPLOY_DIRECTORY: ghcr.io/${{ github.repository }}/webapp-deploy-fixture/deploy
+          PINNED: ghcr.io/${{ github.repository }}/webapp-deploy-fixture@${{ needs.webapp-deploy-image.outputs.digest }}
+          PUSHED: ${{ needs.webapp-deploy-push.outputs.deploy-directory }}
+          REPUSHED: ${{ needs.webapp-deploy-repush.outputs.deploy-directory }}
+          PUSHED_SHA256: ${{ needs.webapp-deploy-push.outputs.compose-sha256 }}
+          REPUSHED_SHA256: ${{ needs.webapp-deploy-repush.outputs.compose-sha256 }}
+        run: |
+          expected=$(sed -e "s|^    image: webapp-fixture-api\$|    image: $PINNED|" \
+            -e "s|^    image: ghcr.io/example/webapp-fixture-web:latest\$|    image: $PINNED|" \
+            tests/fixtures/webapp/docker-compose.yml | sha256sum | cut -d' ' -f1)
+          failed=false
+          if [[ ! $PUSHED =~ ^"$DEPLOY_DIRECTORY"@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the first call's deploy-directory output is '$PUSHED'"
+            failed=true
+          fi
+          if [ "$REPUSHED" != "$PUSHED" ]; then
+            echo "::error::the second call published '$REPUSHED', where the first published '$PUSHED'"
+            failed=true
+          fi
+          if [ "$PUSHED_SHA256" != "$expected" ] || [ "$REPUSHED_SHA256" != "$expected" ]; then
+            echo "::error::the calls rendered compose files with sha256 '$PUSHED_SHA256' and '$REPUSHED_SHA256', where '$expected' was expected"
+            failed=true
+          fi
+          [ "$failed" = false ] || exit 1
+          echo "Both calls published $PUSHED, holding the expected render, sha256 $expected"
+
+  # Each run adds an image and a deploy directory, so each run removes the
+  # versions over a day old. A run still in flight has nothing that old. The
+  # repository published both packages from a workflow, so its token holds
+  # admin on them. A package an earlier job never created answers 404, and
+  # holds nothing to remove.
+  webapp-deploy-prune:
+    needs: webapp-deploy-check
+    if: always()
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+    steps:
+      - name: Delete the fixture packages' versions over a day old
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          cutoff=$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)
+          for name in webapp-deploy-fixture webapp-deploy-fixture/deploy; do
+            package=$(jq -rn --arg name "${GITHUB_REPOSITORY#*/}/$name" '$name | @uri')
+            versions="/users/$OWNER/packages/container/$package/versions"
+            if ! listed=$(gh api --paginate "$versions" --jq ".[] | select(.created_at < \"$cutoff\") | .id" 2> "$RUNNER_TEMP/list.err"); then
+              if grep -q 'HTTP 404' "$RUNNER_TEMP/list.err"; then
+                echo "$name has no package yet"
+                continue
+              fi
+              cat "$RUNNER_TEMP/list.err" >&2
+              exit 1
+            fi
+            for id in $listed; do
+              gh api -X DELETE "$versions/$id"
+            done
+            echo "Deleted $(wc -w <<< "$listed") versions of $name created before $cutoff"
+          done
