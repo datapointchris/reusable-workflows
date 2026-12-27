@@ -861,7 +861,11 @@ jobs:
             echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
             export PATH="$RUNNER_TEMP/swift/usr/bin:$PATH"
           fi
-          installed=$(swift --version 2>&1)
+          if ! installed=$(swift --version 2>&1); then
+            echo "$installed"
+            echo "::error::the pinned Swift ${swift_version} does not start on this image"
+            exit 1
+          fi
           echo "$installed"
           if ! grep -qF "Swift version ${swift_version} " <<<"$installed"; then
             echo "::error::the swift on PATH is not the pinned Swift ${swift_version}"
@@ -870,9 +874,10 @@ jobs:
           swift format --version
 
       # An app's directory holds the XcodeGen project.yml its Xcode project is
-      # generated from, and a package's holds Package.swift. An app's job runs
-      # on the macOS image alone. A package's runs there and again on the
-      # hosted Ubuntu image, where its Linux build is tested.
+      # generated from, and a package's holds Package.swift. An app's
+      # component needs a macOS runs-on, because XcodeGen and xcodebuild run on
+      # macOS alone. A package's job runs on whatever runs-on its component
+      # names.
       #
       # SwiftPM keeps the packages it clones under .build, and the cache is
       # keyed on the Package.resolved that pins them. Only those clones are
@@ -915,13 +920,13 @@ jobs:
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
 
       # An app tests the scheme named as its project, which XcodeGen writes as
-      # <name>.xcodeproj from project.yml's name. It runs on the newest iPhone
-      # simulator that xcodebuild offers for that scheme, because the
-      # simulators an image holds change with its Xcode. xcodebuild also lists
-      # each destination it cannot use, with an error: field, and the parse
-      # drops those. A build plugin or a macro asks for trust before it runs,
-      # which CI cannot give, so both validations are skipped.
-      # Package.resolved pins what they come from.
+      # <name>.xcodeproj from project.yml's name. It runs on an iPhone
+      # simulator of the newest iOS that xcodebuild offers for that scheme,
+      # because the simulators an image holds change with its Xcode.
+      # xcodebuild also lists each destination it cannot use, with an error:
+      # field, and the parse drops those. A build plugin or a macro asks for
+      # trust before it runs, which CI cannot give, so both validations are
+      # skipped. Package.resolved pins what they come from.
       - name: Test
         run: |
           if [ ! -f project.yml ]; then
@@ -1268,7 +1273,11 @@ jobs:
             echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
             export PATH="$RUNNER_TEMP/swift/usr/bin:$PATH"
           fi
-          installed=$(swift --version 2>&1)
+          if ! installed=$(swift --version 2>&1); then
+            echo "$installed"
+            echo "::error::the pinned Swift ${swift_version} does not start on this image"
+            exit 1
+          fi
           echo "$installed"
           if ! grep -qF "Swift version ${swift_version} " <<<"$installed"; then
             echo "::error::the swift on PATH is not the pinned Swift ${swift_version}"
