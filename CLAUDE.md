@@ -17,8 +17,9 @@ README says what each one does and what a caller writes.
   blocks.
 - `.github/workflows/fixtures.yml` runs both release workflows against
   `tests/fixtures/`, and the Go one's `stage: build`. It calls
-  `validate-stacks.yml` once with every stack that has a job, against
-  `tests/fixtures/validate-stacks/`. It passes `caller-workflow-file:
+  `validate-stacks.yml` with every stack that has a job, against
+  `tests/fixtures/validate-stacks/`, and again with `main-caches-only`, which
+  runs the warm and save jobs alone on main. It passes `caller-workflow-file:
   fixtures.yml`, so this repository's own `validate.yml` runs never vouch for
   those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
   on each buildx driver, pushing to a fixture package on ghcr.io, which it
@@ -37,6 +38,22 @@ README says what each one does and what a caller writes.
   listing still holds a copy.
 - forge's tests cover `validate-stacks.yml`'s `already-passed` step against
   recorded API payloads, so this repository holds no bats suite for it.
+- `.github/actions/cache-restore` and `cache-save` are composite actions that
+  pull and push one tool's cache archive, with their shared shell in
+  `.github/actions/cache-archives.bash`. A workflow here runs them from a
+  checkout of this repository at `job.workflow_sha`, because a local action
+  resolves from the workspace. The save logs in through
+  `release/with-openbao-login`, so the checkout keeps that path too. Its
+  `stage` input splits a save into a pack and a push in two jobs, handing the
+  archive on as a run artifact through `actions/upload-artifact` and
+  `actions/download-artifact`. The action pins both by major tag, as this
+  repository pins every `actions/*` action. The scope's role and secret names
+  are homelab's, in `host-deploys/ci_cache_scopes.py`, and
+  `cache_push_login` is their one copy here. `fixtures.yml` runs both
+  scripts through
+  `tests/cache-actions-against-zot.sh` against a Zot in Docker and
+  `tests/openbao-stub.py`. A job calling a reusable workflow can run no
+  service container, so those jobs run the scripts themselves.
 - `tests/*.bats` run single steps of the workflows, extracted from the YAML by
   step id. They run against scratch repositories, a bare repository standing
   in for `origin`, `tests/github-api-stub.py`, `tests/openbao-stub.py`, and a
@@ -64,9 +81,10 @@ on their next run.
   a scope the callers do not grant fails every caller's run before a job
   starts. The README tells a release workflow's callers to grant
   `contents: write` and nothing else, and `validate-stacks.yml`'s callers to
-  grant `contents: read` and `actions: write`. `image-build.yml` asks for no
-  scope, so its job holds what the call grants, and a scope added to it would
-  fail every call that lacks it. `delete-run-artifact.yml`'s callers grant
+  grant `contents: read`, `actions: write` and `id-token: write`.
+  `image-build.yml` asks for no scope, so its job holds what the call grants,
+  and a scope added to it would fail every call that lacks it.
+  `delete-run-artifact.yml`'s callers grant
   `actions: write`.
 - **A job that needs a scope the release workflows' callers lack goes in a
   workflow of its own.** GitHub checks every job of a called workflow at
