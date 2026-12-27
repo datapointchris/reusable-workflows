@@ -13,6 +13,11 @@
 #
 # validate.yml is this repository's own CI. forge renders its steps from the
 # blocks validate-stacks.yml is rendered from, so it is left out.
+#
+# A step whose `if:` names runner.os == 'macOS' runs on the hosted macOS image
+# alone, as the swift job's XcodeGen install does. No macOS runner names a
+# mirror, and a Linux runner cannot run the macOS binary the step installs. So
+# the fixture passes over that step and says so in a notice.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -83,14 +88,20 @@ for workflow in "$root"/.github/workflows/*.yml; do
   [ "${workflow##*/}" != validate.yml ] || continue
   while read -r job index; do
     [ -n "$job" ] || continue
+    export JOB=$job INDEX=$index
+    label="${workflow##*/} $job: $(yq '.jobs[strenv(JOB)].steps[env(INDEX)] | .name // .id' "$workflow")"
+    case "$(yq '.jobs[strenv(JOB)].steps[env(INDEX)].if // ""' "$workflow")" in
+      *"runner.os == 'macOS'"*)
+        echo "::notice::$label runs on macOS alone, so this fixture passes over it"
+        continue
+        ;;
+    esac
     steps=$((steps + 1))
     step="$work/step-$steps"
     mkdir -p "$step/temp" "$step/home"
-    export JOB=$job INDEX=$index
     yq '.jobs[strenv(JOB)].steps[env(INDEX)].run' "$workflow" >"$step/run.sh"
     yq '.jobs[strenv(JOB)].steps[env(INDEX)].env // {} | to_entries[] | "export " + .key + "=" + (.value | tostring | @sh)' \
       "$workflow" >"$step/env.sh"
-    label="${workflow##*/} $job: $(yq '.jobs[strenv(JOB)].steps[env(INDEX)] | .name // .id' "$workflow")"
     if grep -qF "\${{" "$step/run.sh" "$step/env.sh"; then
       echo "::error::$label reads a workflow expression, which this fixture cannot fill"
       failed=$((failed + 1))

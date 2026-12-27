@@ -53,7 +53,10 @@ README says what each one does and what a caller writes.
   new `run` step that downloads past the mirror, or names one architecture,
   fails that job. A `uses:` step is never run there, so an action that
   downloads a pinned release itself, as goreleaser-action does, passes it
-  unseen. Each such tool is downloaded by a `run` step instead.
+  unseen. Each such tool is downloaded by a `run` step instead. A step whose
+  `if:` names `runner.os == 'macOS'` is passed over with a notice, as the
+  swift job's XcodeGen install is. It runs on the hosted macOS image alone,
+  which names no mirror, and a Linux runner cannot run what it installs.
 - forge's tests cover `validate-stacks.yml`'s `already-passed` step against
   recorded API payloads, so this repository holds no bats suite for it.
 - `.github/actions/cache-restore` and `cache-save` are composite actions that

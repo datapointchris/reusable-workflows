@@ -920,7 +920,9 @@ download_release_asset uv.tar.gz \
 `validate-stacks.yml`'s downloads take the same form, from forge's blocks.
 `fixtures.yml`'s `release-downloads` job runs every such step on an `X64` and
 an `ARM64` runner. It refuses each github.com release URL and serves the
-assets from a stand-in mirror.
+assets from a stand-in mirror. It passes over a step that runs on macOS alone,
+as the swift job's XcodeGen install does. The hosted macOS image names no
+mirror.
 
 ## A failed release is finished by re-running it
 
