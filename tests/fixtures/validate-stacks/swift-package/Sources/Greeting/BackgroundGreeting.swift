@@ -9,7 +9,7 @@
         /// foreground, and runs it unless that time has already run out.
         public static func finish(_ greeting: Greeting, then deliver: @escaping @Sendable (String) -> Void) {
             let text = greeting.text
-            ProcessInfo.processInfo.performExpiringActivity(reason: "Finish the greeting") { expired in
+            ProcessInfo.processInfo.performExpiringActivity(withReason: "Finish the greeting") { expired in
                 if !expired {
                     deliver(text)
                 }
