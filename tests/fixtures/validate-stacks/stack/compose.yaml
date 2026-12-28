@@ -2,4 +2,4 @@ services:
   web:
     build: .
     ports:
-      - "127.0.0.1:18080:8080"
+      - "127.0.0.1:${SMOKE_PORT:?the env file names SMOKE_PORT}:8080"

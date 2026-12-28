@@ -22,9 +22,10 @@ README says what each one does and what a caller writes.
   `tests/fixtures/validate-stacks/`, and again with `main-caches-only`, which
   runs the warm and save jobs alone on main. The first call also names
   `tests/fixtures/validate-stacks/stack` as its stack smoke and its one image
-  build. So the stack-smoke job starts that compose stack, curls it and runs
-  its Playwright test. The image-build job builds its Dockerfile through
-  `image-build.yml` with no push. It passes `caller-workflow-file:
+  build. So the stack-smoke job starts that compose stack on the port its
+  `smoke.env` names, curls it and runs its Playwright test. The image-build
+  job builds its Dockerfile through `image-build.yml`'s `v1` release with no
+  push. It passes `caller-workflow-file:
   fixtures.yml`, so this repository's own `validate.yml` runs never vouch for
   those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
   on each buildx driver, pushing to a fixture package on ghcr.io, which it

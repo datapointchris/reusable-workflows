@@ -495,8 +495,8 @@ jobs:
       stacks: '["go", "docker"]'
       components: '{"go": [{"dir": "api"}, {"dir": "worker"}]}'
       hooks: '["check-yaml", "gofumpt", "golangci-lint"]'
-      stack-smoke: '{"compose-file": "docker-compose.dev.yml", "playwright": "web"}'
-      image-builds: '[{"image": "ghcr.io/owner/api", "target": "production"}]'
+      stack-smoke: '{"compose-file": "docker-compose.dev.yml", "env-files": "tests/testing.env", "playwright": "web"}'
+      image-builds: '[{"image": "ghcr.io/owner/api", "target": "production", "cache-ref": "ghcr.io/owner/api:buildcache"}]'
       runs-on: '["self-hosted", "private-ci", "daemon-free"]'
       docker-runs-on: '["self-hosted", "private-ci", "docker"]'
       cache-registry: ${{ vars.HOMELAB_REGISTRY }}   # left out on a GitHub-hosted runner
@@ -537,21 +537,27 @@ no list. So every list arrives as JSON.
 - **docker runs no job.** In the hooks job, it installs Docker Compose for the
   hooks that parse compose files.
 - **`stack-smoke` drives the caller's dev stack.** Its `compose-file` names the
-  stack's compose file from the repository root. The job installs the pinned
-  Docker Compose and runs `docker compose up --build --wait`, so every service
-  is built, started and healthy before anything else runs. Then it runs the
-  optional `command` under bash. Then it runs the optional `playwright`
-  directory's suite in `mcr.microsoft.com/playwright`, at the release that
-  directory's `package-lock.json` locks, on the runner's network. It prints the
-  stack's logs on any end but a cancel. The stack stops with the job, because
-  each job has a Docker daemon of its own.
-- **`image-builds` lists the images the caller's release builds, and each one
+  stack's compose file from the repository root. Its optional `env-files`
+  names env files from the root, separated by commas, which Compose reads as
+  `COMPOSE_ENV_FILES`. The job installs the pinned Docker Compose and runs
+  `docker compose up --build --wait`, so every service is built, started and
+  healthy before anything else runs. Then it runs the optional `command` under
+  bash. Then it runs the optional `playwright` directory's suite in
+  `mcr.microsoft.com/playwright`, on the runner's network. The image's release
+  is the one that the directory's `package-lock.json` locks, or the workspace
+  root's where the directory has none. `npm ci --strict-allow-scripts` installs
+  from that lock's directory. It prints the stack's logs on any end but a
+  cancel. Each step has a limit of its own, so a hung step fails and the logs
+  still print. The stack stops with the job, because each job has a Docker
+  daemon of its own.
+- **`image-builds` lists images the caller's release builds, and each one
   builds without a push.** The `image-build` job is a matrix over the list.
-  Each entry calls `image-build.yml` at this workflow's own commit, through
-  `$/`, with `push: false`. Each entry's `image` names the path the release
-  pushes to, whose `buildcache` the build reads. `context`, `file`, `target`
-  and `build-args` are `image-build.yml`'s inputs. So a broken Dockerfile
-  fails the pull request rather than the release.
+  Each entry calls `image-build.yml@v1`, the release every release job calls,
+  with `push: false`. Each entry's `image` names the path the release pushes
+  to, whose cache the build reads. `context`, `file`, `target`, `platforms`,
+  `cache-ref` and `build-args` are `image-build.yml`'s inputs. `platforms`
+  defaults to `linux/amd64`, as `image-build.yml`'s does. So a broken
+  Dockerfile fails the pull request rather than the release.
 - **`docker-runs-on` names the labels for `stack-smoke` and `image-build`**,
   the two jobs that need a Docker daemon. Empty takes `runs-on`.
 - **A swift component runs on its own `runs-on`, or on the `runs-on` input
