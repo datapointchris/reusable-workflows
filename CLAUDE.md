@@ -27,9 +27,12 @@ README says what each one does and what a caller writes.
   prunes. A third call checks `ref` and `context-artifact`. It builds
   `tests/fixtures/docs` through `docs-deploy.yml`. On a branch it releases
   the same fixture through `static-site-release.yml` to ghcr.io, under a
-  prefix and a scratch tag prefix. `tests/static-site-release-against-ghcr.sh`
-  then checks the tag, the manifests' version tag and the served image, and
-  deletes the scratch tags. It prunes those packages too. It runs each stack of
+  prefix, packages of the run attempt's own and a scratch tag prefix. A second
+  call releases the same commit again, as a re-run does.
+  `tests/static-site-release-against-ghcr.sh` then checks the tag, the
+  manifests' version tag, the served image and that both calls name one
+  release, and deletes the scratch tags. A last job deletes the attempt's
+  packages whole. It runs each stack of
   `cross-platform.yml` against its project under
   `tests/fixtures/cross-platform/`. It pushes `tests/fixtures/webapp`'s deploy
   directory to ghcr.io through `webapp-deploy.yml`, and prunes the packages

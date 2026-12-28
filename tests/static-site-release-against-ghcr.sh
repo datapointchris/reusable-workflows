@@ -2,10 +2,11 @@
 # Checks what static-site-release.yml published for tests/fixtures/docs on a
 # scratch tag at this run's commit: the tag at the commit, the manifests'
 # version tag at the pushed digest, and the image serving the site under its
-# prefix, read-only as its uid. fixtures.yml runs it on a branch push, with
-# GH_TOKEN granted contents: write and packages: read. Every tag under the
-# call's tag prefix is deleted on exit, so a call that failed after tagging
-# leaves none either.
+# prefix, read-only as its uid with every capability dropped. A second call
+# released the same commit again, as a re-run does, and must name the same
+# release. fixtures.yml runs it on a branch push, with GH_TOKEN granted
+# contents: write and packages: read. Every tag under the calls' tag prefix is
+# deleted on exit, so a call that failed after tagging leaves none either.
 set -euo pipefail
 
 : "${TAG_PREFIX:?names the scratch prefix the call tagged under}"
@@ -43,6 +44,10 @@ if [ "$RESULT" != success ]; then
   echo "::error::the static-site-release.yml call ended ${RESULT}"
   exit 1
 fi
+expect "the second call's result" "${AGAIN_RESULT:-}" success
+expect "the second call's tag" "${AGAIN_TAG:-}" "$TAG"
+expect "the second call's image" "${AGAIN_IMAGE:-}" "$IMAGE"
+expect "the second call's manifests" "${AGAIN_MANIFESTS:-}" "$MANIFESTS"
 
 tagged=$(gh api "${api}/git/ref/tags/${TAG}" --jq .object.sha)
 expect "the commit ${TAG} names" "$tagged" "$GITHUB_SHA"
