@@ -16,6 +16,11 @@
 # job's cache. The restore stops once DEADLINE_SECONDS have passed since it
 # started, counting the download and the unpack together.
 #
+# A whole archive can still hold the wrong tree. A pre-commit archive holding
+# an ELF binary built for another machine than this runner's runs the job cold
+# too. Its tree never reaches the tool's directory, so the save packs only what
+# this runner built and writes a native archive over it under the same tag.
+#
 # The pull login is the two files CI_CACHE_PULL_USERNAME_FILE and
 # CI_CACHE_PULL_PASSWORD_FILE name. Where either is not a regular file, the
 # registry is read with no login.
@@ -152,6 +157,10 @@ fi
 rm -f "$staging/archive"
 if [ "$tool" = go-build ] && [ ! -f "$staging/tree/README" ]; then
   finish unreadable "$reference holds no Go build cache at its root."
+fi
+if [ "$tool" = pre-commit ] && ! foreign=$(cache_foreign_binaries "$staging/tree"); then
+  read -r count machine path <<<"$foreign"
+  finish foreign "$reference holds $count binaries built for $machine, such as $path, where this runner is $(uname -m), so the job runs cold and builds its own."
 fi
 unpacked=$((SECONDS - started))
 

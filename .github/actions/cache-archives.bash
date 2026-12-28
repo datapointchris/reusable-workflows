@@ -76,6 +76,61 @@ cache_tag() {
   echo "$tag"
 }
 
+# cache_elf_machine prints this runner's ELF machine as od prints the header's
+# two little-endian bytes at offset 18, high byte first. It prints nothing for
+# a machine it does not name.
+cache_elf_machine() {
+  case $(uname -m) in
+    x86_64 | amd64) echo 003e ;;
+    aarch64 | arm64) echo 00b7 ;;
+  esac
+}
+
+# cache_machine_name <machine> prints the name of an ELF machine as
+# cache_elf_machine prints it.
+cache_machine_name() {
+  case $1 in
+    003e) echo x86_64 ;;
+    00b7) echo aarch64 ;;
+    0028) echo arm ;;
+    0003) echo i386 ;;
+    *) echo "e_machine-0x$1" ;;
+  esac
+}
+
+# cache_foreign_binaries <tree> fails where an ELF file in a pre-commit
+# environment under <tree> was built for another machine than this runner's,
+# and prints how many were, the first one's machine, and its path under <tree>.
+# A runner whose machine it does not name passes every tree.
+#
+# A pre-commit environment holds binaries built for the runner that filled it,
+# and pre-commit reuses an installed environment without running it. So an
+# archive packed on another machine fails each hook it serves with an exec
+# format error, and every save packs it again under the same tag. Only the
+# environments, <lang>env-* and <lang>_env-*, are read, because a hook repo's
+# clone is the same source on every machine.
+cache_foreign_binaries() {
+  local tree=$1 want list count row machine path
+  want=$(cache_elf_machine)
+  [ -n "$want" ] || return 0
+  list=$(mktemp) || return 0
+  find "$tree" -type f -path '*env-*/*' -readable -size +1k \
+    \( -perm -u+x -o -name '*.so' -o -name '*.so.*' -o -name '*.node' \) -print0 >"$list"
+  # head -q writes each file's first 20 bytes with no header between files, so
+  # od prints one row per file.
+  read -r count row machine < <(xargs -0 -r head -qc 20 <"$list" | od -An -v -tx1 -w20 \
+    | awk -v want="$want" '$1 == "7f" && $2 == "45" && $3 == "4c" && $4 == "46" && $20 $19 != want {
+      n++; if (!row) { row = NR; machine = $20 $19 } } END { print n + 0, row + 0, machine }')
+  if [ "${count:-0}" -eq 0 ]; then
+    rm -f "$list"
+    return 0
+  fi
+  path=$(sed -z -n "${row}p" "$list" | tr -d '\0')
+  rm -f "$list"
+  echo "$count $(cache_machine_name "$machine") ${path#"$tree"/}"
+  return 1
+}
+
 # cache_scope <scope> fails for a word that cannot name a scope. homelab's
 # host-deploys/ci_cache_scopes.py owns the scopes, and Zot and OpenBao refuse
 # one it does not list, so this checks only that the word can sit in a path.
@@ -136,7 +191,7 @@ cache_report() {
   local verb=$1 tool=$2 scope=$3 state=$4 detail=$5 level=notice
   case $state in
     hit | saved | packed) level='' ;;
-    unreadable | refused) level=warning ;;
+    unreadable | refused | foreign) level=warning ;;
   esac
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
     echo "state=$state" >>"$GITHUB_OUTPUT"

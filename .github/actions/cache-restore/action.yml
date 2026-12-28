@@ -6,7 +6,8 @@ description: >-
   module cache's tag is the hash of its tracked lock files. It downloads whole
   before it unpacks, and unpacks into a staging directory that renames into
   place once whole. A missing archive, a refused login, a registry that does
-  not answer, or a restore past 180 s leaves the tool a directory of the job's
+  not answer, a pre-commit archive holding a binary built for another machine
+  than the runner's, or a restore past 180 s leaves the tool a directory of the job's
   own and passes, so the job runs cold. A link at the tool's path goes, and a
   directory already there keeps what the job wrote in it. Each restore writes one line to the
   job's summary.
@@ -36,7 +37,7 @@ inputs:
 
 outputs:
   state:
-    description: "hit, no-archive or unreadable."
+    description: "hit, no-archive, unreadable, or foreign where a pre-commit archive holds a binary built for another machine."
     value: ${{ steps.restore.outputs.state }}
   directory:
     description: "The tool's cache directory, which its variable now names. Empty where none could be made."

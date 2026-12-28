@@ -10,8 +10,9 @@
 # round-trip saves a Go build cache built from tests/fixtures/validate-stacks/go
 # as the main scope's archive, and restores it into an empty directory. It
 # checks the manifest's shape, which fleet's run pods read, that a save packed
-# in one job pushes from another, that a changed lock file misses, and that
-# OpenBao's refusal of a pull request's identity pushes nothing. hanging-registry points
+# in one job pushes from another, that a changed lock file misses, that a
+# pre-commit archive holding a binary built for another machine runs the job
+# cold, and that OpenBao's refusal of a pull request's identity pushes nothing. hanging-registry points
 # a restore at tests/hanging-registry.py, which never finishes sending the
 # layer, and checks that the restore gives up at its deadline and runs cold.
 set -euo pipefail
@@ -199,6 +200,23 @@ round_trip() {
   echo 'example.com/m v1.0.1 h1:second=' >"$workspace/go.sum"
   action restore go-mod "$work/changed-lock" GITHUB_WORKSPACE="$workspace" "${login[@]}"
   check "a changed go.sum finds no archive" is "$state" no-archive
+
+  # pre-commit's environments hold the binaries its hooks run, and an archive
+  # packed on another machine once reached runners under their own tag.
+  local hook_bin=$work/root/pre-commit/repo1/golangenv-default/bin foreign=b7
+  [ "$(uname -m)" = x86_64 ] || foreign=3e
+  mkdir -p "$hook_bin"
+  cp "$(type -P true)" "$hook_bin/native-hook"
+  action save pre-commit "$work/root" "${openbao[@]}"
+  action restore pre-commit "$work/native" "${login[@]}"
+  check "a pre-commit archive of this machine's binaries is a hit" is "$state" hit
+  { printf '\x7fELF\x02\x01\x01' && head -c 11 /dev/zero && printf '%b\0' "\\x$foreign" && head -c 2048 /dev/zero; } >"$hook_bin/foreign-hook"
+  chmod +x "$hook_bin/foreign-hook"
+  action save pre-commit "$work/root" "${openbao[@]}"
+  action restore pre-commit "$work/foreign" "${login[@]}"
+  check "one holding a binary built for another machine is foreign" is "$state" foreign
+  check "and the job installs its hooks in an empty directory" empty_dir "$work/foreign/pre-commit"
+  check "PRE_COMMIT_HOME names it" env_names "PRE_COMMIT_HOME=$work/foreign/pre-commit"
 
   local before after
   before=$(curl -sS -u "$pull:$pull_password" -I -H 'Accept: application/vnd.oci.image.manifest.v1+json' \

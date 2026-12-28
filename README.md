@@ -609,6 +609,15 @@ no list. So every list arrives as JSON.
   unpacks.** The tree unpacks beside `<directory>/<tool>` and renames into
   place once whole. The tool's variable, such as `GOCACHE`, then points there
   for the rest of the job. The restore gives up after 180 s.
+- **The restore refuses a pre-commit archive that holds an ELF binary built
+  for another machine**, so the job runs cold. pre-commit reuses an installed
+  environment without running it first. Each hook that runs a foreign binary
+  then fails with an exec format error. The refused tree never reaches the
+  tool's directory, so main's next save writes a native archive over it under
+  the same tag. The check reads the header of each executable, `.so` and
+  `.node` file in an environment (`<lang>env-*`), and leaves the hook repos'
+  clones alone, because their source is the same on every machine. On a
+  runner other than x86_64 or aarch64, it passes every tree.
 - **Every failed restore leaves the tool a directory of the job's own and
   passes**, so the job runs cold. A link at the tool's path is removed, and
   the directory is made where it is missing. A directory already there keeps
@@ -626,7 +635,7 @@ no list. So every list arrives as JSON.
   downloads it, pushes it and deletes it, so its job needs `actions: write`.
   Left empty, one step packs and pushes.
 - **Each writes one line to the job summary**: a hit, no archive, unreadable,
-  packed, saved, empty or refused. A hit, a pack or a save also gives the size
+  foreign, packed, saved, empty or refused. A hit, a pack or a save also gives the size
   and the seconds it took. The `state` output carries the same word.
 
 `tests/cache-actions-against-zot.sh` runs both scripts against a Zot in
