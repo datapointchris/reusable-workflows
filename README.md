@@ -155,11 +155,12 @@ The called jobs run on the caller's runners, against the caller's checkout.
   it pushes a branch, so that calling job grants `contents: write`. Under
   `artifact` it only reads.
   `validate-stacks.yml`'s calling job grants `contents: read`,
-  `actions: write` and `id-token: write`. Its cancel jobs cancel the run once
-  a job fails, and `already-passed` reads earlier runs. `save-main-caches`
-  mints the OIDC token it logs in to OpenBao with, and deletes the artifacts
-  it pushed. GitHub checks that job's permissions at startup even where it
-  skips, so every caller grants it.
+  `actions: write`, `id-token: write` and `packages: read`. Its cancel jobs
+  cancel the run once a job fails, and `already-passed` reads earlier runs.
+  `save-main-caches` mints the OIDC token it logs in to OpenBao with, and
+  deletes the artifacts it pushed. `image-build` reads each image's layer
+  cache from ghcr.io. GitHub checks both jobs' permissions at startup even
+  where they skip, so every caller grants them.
   `image-build.yml` asks for no scope, so its job holds what the call grants.
   Its section says which scope a push, a private pull and an OpenBao read each
   need. `delete-run-artifact.yml`'s calling job grants `actions: write`,
@@ -489,11 +490,15 @@ jobs:
       actions: write                 # the cancel jobs; already-passed reads runs
       contents: read
       id-token: write                # save-main-caches, checked at startup even where it skips
+      packages: read                 # image-build's cache read, checked at startup the same way
     with:
       stacks: '["go", "docker"]'
       components: '{"go": [{"dir": "api"}, {"dir": "worker"}]}'
       hooks: '["check-yaml", "gofumpt", "golangci-lint"]'
+      stack-smoke: '{"compose-file": "docker-compose.dev.yml", "env-files": "tests/testing.env", "playwright": "web"}'
+      image-builds: '[{"image": "ghcr.io/owner/api", "target": "production", "cache-ref": "ghcr.io/owner/api:buildcache"}]'
       runs-on: '["self-hosted", "private-ci", "daemon-free"]'
+      docker-runs-on: '["self-hosted", "private-ci", "docker"]'
       cache-registry: ${{ vars.HOMELAB_REGISTRY }}   # left out on a GitHub-hosted runner
 
   # Only this workflow's own push run on main calls for the caches, so a
@@ -505,6 +510,7 @@ jobs:
       actions: write
       contents: read
       id-token: write
+      packages: read
     with:
       stacks: '["go", "docker"]'
       components: '{"go": [{"dir": "api"}, {"dir": "worker"}]}'
@@ -530,6 +536,30 @@ no list. So every list arrives as JSON.
   `Go tests and vulnerabilities in api`.
 - **docker runs no job.** In the hooks job, it installs Docker Compose for the
   hooks that parse compose files.
+- **`stack-smoke` drives the caller's dev stack.** Its `compose-file` names the
+  stack's compose file from the repository root. Its optional `env-files`
+  names env files from the root, separated by commas, which Compose reads as
+  `COMPOSE_ENV_FILES`. The job installs the pinned Docker Compose and runs
+  `docker compose up --build --wait`, so every service is built, started and
+  healthy before anything else runs. Then it runs the optional `command` under
+  bash. Then it runs the optional `playwright` directory's suite in
+  `mcr.microsoft.com/playwright`, on the runner's network. The image's release
+  is the one that the directory's `package-lock.json` locks, or the workspace
+  root's where the directory has none. `npm ci --strict-allow-scripts` installs
+  from that lock's directory. It prints the stack's logs on any end but a
+  cancel. Each step has a limit of its own, so a hung step fails and the logs
+  still print. The stack stops with the job, because each job has a Docker
+  daemon of its own.
+- **`image-builds` lists images the caller's release builds, and each one
+  builds without a push.** The `image-build` job is a matrix over the list.
+  Each entry calls `image-build.yml@v1`, the release every release job calls,
+  with `push: false`. Each entry's `image` names the path the release pushes
+  to, whose cache the build reads. `context`, `file`, `target`, `platforms`,
+  `cache-ref` and `build-args` are `image-build.yml`'s inputs. `platforms`
+  defaults to `linux/amd64`, as `image-build.yml`'s does. So a broken
+  Dockerfile fails the pull request rather than the release.
+- **`docker-runs-on` names the labels for `stack-smoke` and `image-build`**,
+  the two jobs that need a Docker daemon. Empty takes `runs-on`.
 - **A swift component runs on its own `runs-on`, or on the `runs-on` input
   where it names none.** An app's directory holds an XcodeGen `project.yml`.
   Its job generates the Xcode project and runs `xcodebuild test` on the scheme
@@ -764,7 +794,8 @@ holding `image.tar` where `upload-image` is true.
   refuses an anonymous pull answers its read with a miss, and the build then
   runs every step and stays green.
 - **A build that neither pushes nor sets `upload-image` keeps no image.** It
-  checks that the Dockerfile builds. Every private repository's artifacts share
+  checks that the Dockerfile builds. `validate-stacks.yml`'s `image-build` job
+  calls it that way for each image its caller lists. Every private repository's artifacts share
   one storage allowance, and past it GitHub refuses every upload on the
   account. So the tarball is uploaded only on request, and no build record is
   uploaded at all.

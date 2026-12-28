@@ -20,7 +20,12 @@ README says what each one does and what a caller writes.
   `tests/fixtures/`, and the Go one's `stage: build`. It calls
   `validate-stacks.yml` with every stack that has a job, against
   `tests/fixtures/validate-stacks/`, and again with `main-caches-only`, which
-  runs the warm and save jobs alone on main. It passes `caller-workflow-file:
+  runs the warm and save jobs alone on main. The first call also names
+  `tests/fixtures/validate-stacks/stack` as its stack smoke and its one image
+  build. So the stack-smoke job starts that compose stack on the port its
+  `smoke.env` names, curls it and runs its Playwright test. The image-build
+  job builds its Dockerfile through `image-build.yml`'s `v1` release with no
+  push. It passes `caller-workflow-file:
   fixtures.yml`, so this repository's own `validate.yml` runs never vouch for
   those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
   on each buildx driver, pushing to a fixture package on ghcr.io, which it
@@ -103,7 +108,9 @@ on their next run.
   a scope the callers do not grant fails every caller's run before a job
   starts. The README tells a release workflow's callers to grant
   `contents: write` and nothing else, and `validate-stacks.yml`'s callers to
-  grant `contents: read`, `actions: write` and `id-token: write`.
+  grant `contents: read`, `actions: write`, `id-token: write` and
+  `packages: read`. Its `image-build` job takes the last, to read each image's
+  layer cache from ghcr.io.
   `image-build.yml` asks for no scope, so its job holds what the call grants,
   and a scope added to it would fail every call that lacks it.
   `delete-run-artifact.yml`'s callers grant `actions: write`.
