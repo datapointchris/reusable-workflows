@@ -331,6 +331,86 @@ jobs:
             exit 1
           fi
 
+  # static-site-release.yml releases the same fixture under a prefix, as a site
+  # beside others on one host is served, on a scratch tag at this run's
+  # commit. The image and the manifests go to ghcr.io, signed keylessly, as a
+  # public caller's release goes. It runs only on a branch, so main's release
+  # run writes nothing before it cuts a version. It waits for validate-stacks,
+  # whose cancel jobs would otherwise stop it between tagging and deleting.
+  static-site-release:
+    needs: validate-stacks
+    if: github.ref != 'refs/heads/main'
+    uses: ./.github/workflows/static-site-release.yml
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+    with:
+      registry-path: ghcr.io/${{ github.repository }}/static-site-fixture
+      run-as-user: 65532
+      name: static-site-fixture
+      prefix: /static-site-fixture/
+      directory: tests/fixtures/docs
+      tag-prefix: static-site-fixture/${{ github.run_id }}-${{ github.run_attempt }}/
+      release-branch: ${{ github.ref_name }}
+
+  static-site-release-check:
+    needs: static-site-release
+    if: ${{ !cancelled() && github.ref != 'refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the tag, the manifests and the served site, then delete the tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESULT: ${{ needs.static-site-release.result }}
+          TAG_PREFIX: static-site-fixture/${{ github.run_id }}-${{ github.run_attempt }}/
+          TAG: ${{ needs.static-site-release.outputs.tag }}
+          VERSION: ${{ needs.static-site-release.outputs.version }}
+          IMAGE: ${{ needs.static-site-release.outputs.image }}
+          MANIFESTS: ${{ needs.static-site-release.outputs.manifests }}
+          PREFIX: /static-site-fixture/
+          RUN_AS_USER: 65532
+        run: tests/static-site-release-against-ghcr.sh
+
+  # Each run adds an image, a manifests artifact and its signature, so each
+  # run removes the versions over a day old, as webapp-deploy-prune does.
+  static-site-release-prune:
+    needs: static-site-release-check
+    if: always()
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+    steps:
+      - name: Delete the fixture packages' versions over a day old
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          cutoff=$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)
+          for name in static-site-fixture/web static-site-fixture/manifests; do
+            package=$(jq -rn --arg name "${GITHUB_REPOSITORY#*/}/$name" '$name | @uri')
+            versions="/users/$OWNER/packages/container/$package/versions"
+            if ! listed=$(gh api --paginate "$versions" --jq ".[] | select(.created_at < \"$cutoff\") | .id" 2> "$RUNNER_TEMP/list.err"); then
+              if grep -q 'HTTP 404' "$RUNNER_TEMP/list.err"; then
+                echo "$name has no package yet"
+                continue
+              fi
+              cat "$RUNNER_TEMP/list.err" >&2
+              exit 1
+            fi
+            for id in $listed; do
+              gh api -X DELETE "$versions/$id"
+            done
+            echo "Deleted $(wc -w <<< "$listed") versions of $name created before $cutoff"
+          done
+
   # delete-run-artifact.yml on what staged-build kept, once its last reader
   # passed. On a branch that reader is finish-against-github. On main that job
   # skips by its own if, and nothing reads the artifact.

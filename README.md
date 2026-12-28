@@ -22,6 +22,9 @@ repository needs, written once and called with `uses:`. These workflows ship:
 - `docs-deploy.yml` builds a MkDocs site under a pinned uv and uploads it as
   the `site` artifact. On request it also pushes the site to the `gh-pages`
   branch.
+- `static-site-release.yml` releases a static site on every push: an image
+  that serves it with Caddy and a Pagefind index of its own, and signed
+  manifests that Flux applies.
 - `validate-stacks.yml` runs a repository's CI from the stacks, components and
   hooks its `validate.yml` passes in: one job per stack, the pre-commit hooks,
   and a scan for findings the change adds. forge renders it from the same
@@ -129,6 +132,9 @@ The run stays green, and `gh release view` shows the previous release.
 | How does a docs site reach the docs hub | `docs-deploy.yml`, `deploy-target: artifact` | the `site` artifact in the caller's run |
 | How does a docs site reach GitHub Pages | `deploy-target: gh-pages` | `mkdocs.yml` in `directory`, on the default branch |
 | Why did a docs run push nothing to GitHub Pages | the gh-pages step's notice | the commit `gh-pages` last published |
+| How does a static site reach a cluster as an image of its own | `static-site-release.yml` | the built site, and the caller's `registry-path` |
+| What version does this site get next | `static-site-release.yml`'s version step | the first-parent commits on the release branch |
+| How does a hub's search take in a site served under a prefix | the site's bundle at `<prefix>pagefind/` | the site alone, indexed by Pagefind in its release |
 | Which checks does this repository's CI run | `validate-stacks.yml` | `stacks`, `components` and `hooks` from the caller's `validate.yml` |
 | Why did a push to main skip every job but one | `validate-stacks.yml`'s `already-passed` | the caller's passed runs on that tree, found by `caller-workflow-file` |
 | How does a self-hosted job start from main's caches | `validate-stacks.yml`'s `cache-registry` | the main scope's archives, which only a call setting `main-caches-only` writes |
@@ -167,6 +173,9 @@ The called jobs run on the caller's runners, against the caller's checkout.
   `go-release-assets.yml`'s calling job grants `contents: write` and
   `id-token: write`. Its `save-release-caches` job takes the second, and
   GitHub checks that job's grant at startup even where it skips.
+  `static-site-release.yml` asks for no scope. Its calling job grants
+  `contents: write` for the tag and `id-token: write` for OpenBao or a keyless
+  signature, plus `packages: write` where it pushes to ghcr.io.
 
 - **The `concurrency` group**, at the top of the calling workflow. There it
   covers the publish job beside the release as well. `validate-stacks.yml` is
@@ -982,6 +991,12 @@ and the newer run resolves from that release. Where a workflow file changed
 since, or the commit is off the branch, the run writes a notice and cuts
 nothing.
 
+`static-site-release.yml` runs the same check before it pushes anything, so a
+run it leaves to a newer push pushes no image either. Its caller's `paths`
+filter therefore lists `.github/workflows/**` beside the site's own files. A
+push that changes a workflow file then starts the run that releases the commits
+before it.
+
 A Python caller that writes its version into a file is the exception, through
 `version_toml`, `version_variables` or `assets`. Its release commits that file
 on top of the run's commit, and the moved branch refuses the push as
@@ -1032,6 +1047,7 @@ One job of a run prints it, and the step is skipped in every other job:
 | the same with `goreleaser: true` | `goreleaser`, once the binaries are up | `semver` | `semver` |
 | the same in stages | `semver` under `stage: publish` | `semver` under `stage: version` | `semver` under `stage: publish` |
 | `go-release-assets.yml` | `publish`, once every asset is up | the caller's version job | `publish` |
+| `static-site-release.yml` | `release`, once the commit is tagged | never, because every push releases | `release` |
 
 A re-run of a commit that is already released names that release again. A run
 under `noop` or `dry` prints nothing, and neither does a failed job.
@@ -1191,6 +1207,94 @@ one day. The docs hub pulls it as soon as the run completes.
   `uv run --frozen`, so it needs mkdocs among the default groups.
 - **uv downloads the Python that `python` names where the runner has none.**
   So a self-hosted runner needs no Python.
+
+A site served from an image of its own calls `static-site-release.yml`
+instead.
+
+## `static-site-release.yml` — a static site in its own Caddy image, versioned by its commits, and released as signed manifests Flux applies
+
+```yaml
+# .github/workflows/release.yml
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:                                     # every file the build reads, and every workflow file
+      - docs/**
+      - mkdocs.yml
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-site                          # one release at a time
+  cancel-in-progress: false
+
+jobs:
+  site:
+    uses: datapointchris/reusable-workflows/.github/workflows/static-site-release.yml@v1
+    permissions:
+      contents: write                          # the commit's tag
+      id-token: write                          # the keyless signature
+      packages: write                          # pushes to ghcr.io with the job's token
+    with:
+      registry-path: ghcr.io/<owner>/<repo>    # the image goes to .../web, the manifests to .../manifests
+      run-as-user: 10001                       # the image's USER and the pod's runAsUser
+      prefix: /<repo>/                         # served beside other sites on one host
+      tag-prefix: site/                        # where the repository's v tags are another release's
+```
+
+The job builds the site as `docs-deploy.yml` does, indexes it, builds the
+image, pushes the manifests, signs them, and tags the commit
+`<tag-prefix>v<version>`.
+
+- **The version is `1.<first-parent commits on the release branch>.0`.** Each
+  push sorts above the one before, so a push that changes only content
+  releases. A run on any other ref fails before it builds, because its count
+  would claim a version the branch has not reached. `release-branch` names the
+  branch where it is not the default.
+- **Pagefind indexes the built site alone**, into `<site-path>/pagefind/`.
+  Served under `prefix`, the bundle sits at `<prefix>pagefind/`. Pagefind takes
+  a merged bundle's result URLs from the path before `pagefind/`. So a hub that
+  merges it with `mergeIndex: [{bundlePath: "<prefix>pagefind/"}]` links each
+  result under the prefix, and nothing strips the prefix in front of the site.
+- **The image is the pinned Caddy image with one layer added**: the site under
+  `/srv/site<prefix>` and `/etc/caddy/Caddyfile`. crane appends the layer, so
+  the runner needs no Docker daemon. The layer's files carry the commit's time
+  and no owner, so a re-run builds the same digest.
+- **Caddy serves on port 8080 and answers `/health`.** Hashed `.min.js` and
+  `.min.css` bundles keep for a year, and every other path is revalidated on
+  each load. A path with no file gets `<prefix>404.html` where the site has
+  one. Each response carries `content-security-policy`, whose default suits a
+  Material for MkDocs site with Pagefind.
+- **The manifests are a Deployment and a Service named `name`**, which takes
+  the repository's name where it is empty. The pod runs the image by digest as
+  `run-as-user`, on a read-only root with `/data` and `/config` as emptyDirs,
+  and pulls with `image-pull-secret` where one is named. The caller's Flux
+  Kustomization sets the namespace, and may patch either object.
+- **The manifests are pushed as `unsigned-<version>`, signed by digest, and
+  only then tagged `<version>`.** A Flux source following a semver range never
+  sees a version before its signature exists.
+- **`signing-key` signs with an OpenBao transit key**, and writes no entry to
+  Sigstore's public log. The run's summary prints the key's public half, which
+  the Flux source verifies against. With no key, cosign signs keylessly. The
+  certificate then names this file at the ref the caller pinned, as
+  `https://github.com/datapointchris/reusable-workflows/.github/workflows/static-site-release.yml@refs/tags/v1`.
+  Its repository extension names the caller. A Flux source that verifies
+  keylessly matches that identity in `matchOIDCIdentity`.
+- **A re-run sends the same bytes.** The manifests push is reproducible, and
+  the version tag is read before it is written. So a registry that grants only
+  `create` on the manifests accepts a re-run.
+- **A registry that takes a password from OpenBao** takes `registry`,
+  `registry-username`, `openbao-registry-password`, `openbao-role` and
+  `plain-http`, as `webapp-deploy.yml`'s inputs of the same names do. Its
+  calling job grants `id-token: write` in place of `packages: write`. Its role
+  binds this file's `job_workflow_ref`, as that section says.
 
 ## Callers pin `@v1`, and a change reaches them only through a release
 

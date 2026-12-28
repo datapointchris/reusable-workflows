@@ -8,9 +8,9 @@ README says what each one does and what a caller writes.
 
 - `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
   `go-semantic-release.yml`, `go-release-assets.yml`, `image-build.yml`,
-  `delete-run-artifact.yml`, `docs-deploy.yml`, `cross-platform.yml` and
-  `webapp-deploy.yml` are the product. Each carries its inputs and outputs
-  under `on.workflow_call`.
+  `delete-run-artifact.yml`, `docs-deploy.yml`, `static-site-release.yml`,
+  `cross-platform.yml` and `webapp-deploy.yml` are the product. Each carries
+  its inputs and outputs under `on.workflow_call`.
 - `.github/workflows/validate-stacks.yml` is the product too, and forge renders
   it whole. `forge repos plan shared-validate` exits 1 where the committed file
   differs from forge's render, and `forge repos apply shared-validate` rewrites
@@ -25,7 +25,11 @@ README says what each one does and what a caller writes.
   those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
   on each buildx driver, pushing to a fixture package on ghcr.io, which it
   prunes. A third call checks `ref` and `context-artifact`. It builds
-  `tests/fixtures/docs` through `docs-deploy.yml`. It runs each stack of
+  `tests/fixtures/docs` through `docs-deploy.yml`. On a branch it releases
+  the same fixture through `static-site-release.yml` to ghcr.io, under a
+  prefix and a scratch tag prefix. `tests/static-site-release-against-ghcr.sh`
+  then checks the tag, the manifests' version tag and the served image, and
+  deletes the scratch tags. It prunes those packages too. It runs each stack of
   `cross-platform.yml` against its project under
   `tests/fixtures/cross-platform/`. It pushes `tests/fixtures/webapp`'s deploy
   directory to ghcr.io through `webapp-deploy.yml`, and prunes the packages
@@ -86,8 +90,8 @@ README says what each one does and what a caller writes.
 - `.github/workflows/validate.yml`, `.pre-commit-config.yaml`,
   `release/with-openbao-login` and the lint configs are generated from shared
   templates. A hand edit is overwritten on the next regeneration.
-  `image-build.yml` and `webapp-deploy.yml` run `release/with-openbao-login`
-  to read OpenBao.
+  `image-build.yml`, `webapp-deploy.yml` and `static-site-release.yml` run
+  `release/with-openbao-login` to read OpenBao.
 
 ## What breaks callers
 
@@ -109,6 +113,8 @@ on their next run.
   `delete-run-artifact.yml`'s callers grant `actions: write`.
   `go-release-assets.yml`'s callers grant `contents: write` and
   `id-token: write`, the second for `save-release-caches` alone.
+  `static-site-release.yml` asks for no scope. Its callers grant
+  `contents: write` and `id-token: write`, and `packages: write` for ghcr.io.
 - **A job that needs a scope the release workflows' callers lack goes in a
   workflow of its own.** GitHub checks every job of a called workflow at
   startup, a job its inputs skip included. So one such job inside
@@ -117,9 +123,10 @@ on their next run.
   `actions: write`.
 - **The repository must stay public.** A private repository's workflows can be
   called only from other private repositories.
-- **`image-build.yml` and `webapp-deploy.yml` fetch `release/with-openbao-login`
-  by its path.** Each reads raw.githubusercontent.com at the commit the
-  workflow runs from, which a public repository serves without a token. A
+- **`image-build.yml`, `webapp-deploy.yml` and `static-site-release.yml` fetch
+  `release/with-openbao-login` by its path.** Each reads
+  raw.githubusercontent.com at the commit the workflow runs from, which a
+  public repository serves without a token. A
   commit that moves the script and leaves that path behind breaks every image
   build and deploy that reads OpenBao.
 - **Renaming `webapp-deploy.yml`'s deploy job breaks every receiver that reads
@@ -155,7 +162,9 @@ Under `stage: publish`, the upload reads the `released` step's version, and
 `go-release-assets.yml`'s `tip` reads the stream from the tag's part before its
 version, so a newer tag of another stream never supersedes a run.
 `image-build.yml` pushes an image and writes no tag or release, so it runs no
-`tip` either. `webapp-deploy.yml` writes no git ref. Its deploy directory is
+`tip` either. `static-site-release.yml` gates its image and manifests pushes
+on `tip` as well as its tag, so a superseded run pushes nothing.
+`webapp-deploy.yml` writes no git ref. Its deploy directory is
 versioned by the commit, and a push refuses other bytes under a published
 version.
 
@@ -240,12 +249,21 @@ where its tool is pinned:
 - BuildKit, for the `docker-container` driver, by the `image=` reference in
   `image-build.yml`'s setup-buildx-action `driver-opts`, by version and
   digest. The `docker` driver runs the BuildKit inside the runner's daemon.
+- Pagefind, crane, flux and cosign by the `<TOOL>_VERSION` lines of
+  `static-site-release.yml`'s install step, each with its `<TOOL>_SHA256_X64`
+  and `<TOOL>_SHA256_ARM64`. A bump edits a tool's three lines together.
+- uv in `static-site-release.yml` by the `version:` on its setup-uv step, which
+  a regeneration rewrites as it does `docs-deploy.yml`'s.
+- The Caddy image every static site's image is built on, by the
+  `CADDY_IMAGE` of `static-site-release.yml`'s image step, by version and the
+  digest of its index.
 - ORAS by the `ORAS_VERSION` of `webapp-deploy.yml`'s `oras` step, which checks
   each Linux build against its `ORAS_SHA256_X64` or `ORAS_SHA256_ARM64`.
   `fixtures.yml` pushes and pulls through it on every branch push.
 
-A pin moves only in a commit here. `fixtures.yml` runs both release workflows
-and `docs-deploy.yml` at their pins before any caller sees them. It does not
+A pin moves only in a commit here. `fixtures.yml` runs both release workflows,
+`docs-deploy.yml` and, on a branch, `static-site-release.yml` at their pins
+before any caller sees them. It does not
 run `python-publish.yml`. `partial-publish.bats` runs that workflow's build and upload steps with the uv
 on PATH, not the pinned one. No test runs its `twine check` step. So try a new
 twine by hand, on the files `uv build` writes for a real project:
