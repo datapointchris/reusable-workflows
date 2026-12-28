@@ -67,10 +67,13 @@ jobs:
   # package declares iOS, so its macOS entry also builds it for the iOS
   # Simulator, which compiles the code under #if os(iOS). The
   # hooks job sets up go, swift, vue and terraform, and runs two of this
-  # repository's own hooks. This workflow names itself as the caller. No pull
-  # request runs it, so no earlier run vouches for a tree, and every job runs
-  # on main as on a branch. On a hosted runner the restore cannot make
-  # /ci-cache, so each job runs cold without asking the registry.
+  # repository's own hooks. The stack-smoke job starts the fixture stack,
+  # curls its page and runs its Playwright test. The image-build job builds
+  # the same Dockerfile through image-build.yml with no push, so its cache read
+  # misses and nothing reaches ghcr.io. This workflow names itself as the
+  # caller. No pull request runs it, so no earlier run vouches for a tree, and
+  # every job runs on main as on a branch. On a hosted runner the restore
+  # cannot make /ci-cache, so each job runs cold without asking the registry.
   # cache-actions-round-trip covers the registry and OpenBao.
   validate-stacks:
     uses: ./.github/workflows/validate-stacks.yml
@@ -78,6 +81,7 @@ jobs:
       actions: write
       contents: read
       id-token: write
+      packages: read
     with:
       stacks: '["python", "go", "rust", "swift", "vue", "terraform"]'
       components: >-
@@ -90,6 +94,13 @@ jobs:
         "vue": [{"dir": "tests/fixtures/validate-stacks/vue"}],
         "terraform": [{"dir": "tests/fixtures/validate-stacks/terraform"}]}
       hooks: '["check-yaml", "end-of-file-fixer"]'
+      stack-smoke: >-
+        {"compose-file": "tests/fixtures/validate-stacks/stack/compose.yaml",
+        "command": "curl -fsS http://127.0.0.1:18080/ | grep 'The fixture stack is up'",
+        "playwright": "tests/fixtures/validate-stacks/stack/e2e"}
+      image-builds: >-
+        [{"image": "ghcr.io/${{ github.repository }}/stack-smoke-fixture",
+        "context": "tests/fixtures/validate-stacks/stack"}]
       uv-python: "3.13"
       runs-on: '["ubuntu-26.04"]'
       cache-registry: "127.0.0.1:9"
@@ -125,6 +136,7 @@ jobs:
       actions: write
       contents: read
       id-token: write
+      packages: read
     with:
       stacks: '["python", "go", "rust", "swift", "vue", "terraform"]'
       components: >-
