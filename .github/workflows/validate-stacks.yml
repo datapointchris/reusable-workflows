@@ -2038,6 +2038,8 @@ jobs:
     runs-on: ${{ fromJSON(inputs.hooks-runs-on || inputs.runs-on) }}
     timeout-minutes: 60
     continue-on-error: true
+    outputs:
+      filled: ${{ steps.main-head.outputs.current }}
     permissions:
       contents: read
     steps:
@@ -2046,12 +2048,34 @@ jobs:
         uses: actions/checkout@v7
 
       # generated:warm-main-caches
+      # The jobs above restore the main scope, so this job fills every cache
+      # they read. It builds what they build, warms what they warm, and
+      # compiles the tests without running them, which the go job does. A
+      # component that fails leaves its part of a cache unfilled, and the
+      # components after it still fill theirs.
+
+      # A newer push to main fills the same archives from a newer tree, so a
+      # fill for a commit that main has moved past would only be replaced. Every
+      # step after this one runs only where main is still at this commit, and
+      # the save job pushes only what such a fill packed. Where main's head
+      # cannot be read, the fill runs.
+      - name: Read whether main has moved past this commit
+        id: main-head
+        run: |
+          head="$(git ls-remote origin refs/heads/main | cut -f1)" || head=""
+          if [[ -n "$head" && "$head" != "$GITHUB_SHA" ]]; then
+            echo "::notice::main is at $head, past this commit, so its fill and save are skipped"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+
       # The cache actions are this workflow's own repository's, checked out at
       # the commit this workflow runs from, so they move with it. A local action
       # resolves from the workspace, so they sit in it, in a directory holding
       # no source a stack's tools read: the two actions and the OpenBao login.
       - name: Check out the cache actions at this workflow's commit
-        if: ${{ inputs.cache-registry != '' }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && (inputs.cache-registry != '') }}
         uses: actions/checkout@v7
         with:
           repository: ${{ job.workflow_repository }}
@@ -2069,7 +2093,7 @@ jobs:
       # directory of the job's own, empty this early in the job, and passes,
       # so the job runs cold.
       - name: Restore the main scope's go-build cache
-        if: ${{ (inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'go')) || (join(fromJSON(inputs.hooks), '') != '')) }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && ((inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'go')) || (join(fromJSON(inputs.hooks), '') != ''))) }}
         uses: ./.reusable-workflows/.github/actions/cache-restore
         with:
           registry: ${{ inputs.cache-registry }}
@@ -2077,7 +2101,7 @@ jobs:
           tool: go-build
 
       - name: Restore the main scope's go-mod cache
-        if: ${{ (inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'go')) || (join(fromJSON(inputs.hooks), '') != '')) }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && ((inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'go')) || (join(fromJSON(inputs.hooks), '') != ''))) }}
         uses: ./.reusable-workflows/.github/actions/cache-restore
         with:
           registry: ${{ inputs.cache-registry }}
@@ -2085,7 +2109,7 @@ jobs:
           tool: go-mod
 
       - name: Restore the main scope's uv cache
-        if: ${{ (inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'python')) || (join(fromJSON(inputs.hooks), '') != '')) }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && ((inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'python')) || (join(fromJSON(inputs.hooks), '') != ''))) }}
         uses: ./.reusable-workflows/.github/actions/cache-restore
         with:
           registry: ${{ inputs.cache-registry }}
@@ -2093,7 +2117,7 @@ jobs:
           tool: uv
 
       - name: Restore the main scope's pre-commit cache
-        if: ${{ (inputs.cache-registry != '') && (join(fromJSON(inputs.hooks), '') != '') }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && ((inputs.cache-registry != '') && (join(fromJSON(inputs.hooks), '') != '')) }}
         uses: ./.reusable-workflows/.github/actions/cache-restore
         with:
           registry: ${{ inputs.cache-registry }}
@@ -2101,7 +2125,7 @@ jobs:
           tool: pre-commit
 
       - name: Restore the main scope's golangci-lint cache
-        if: ${{ (inputs.cache-registry != '') && ((join(fromJSON(inputs.hooks), '') != '') && (contains(fromJSON(inputs.stacks), 'go'))) }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && ((inputs.cache-registry != '') && ((join(fromJSON(inputs.hooks), '') != '') && (contains(fromJSON(inputs.stacks), 'go')))) }}
         uses: ./.reusable-workflows/.github/actions/cache-restore
         with:
           registry: ${{ inputs.cache-registry }}
@@ -2111,7 +2135,7 @@ jobs:
       # The go on PATH, which this job's tests or its Go hooks call. Each
       # job that needs Go installs it here.
       - name: Install the Go ${{ fromJSON(inputs.components).go[0].dir }}/go.mod names
-        if: ${{ contains(fromJSON(inputs.stacks), 'go') }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && (contains(fromJSON(inputs.stacks), 'go')) }}
         uses: actions/setup-go@v7
         with:
           # Action inputs resolve from the workspace root, not the job's
@@ -2120,18 +2144,14 @@ jobs:
           cache: ${{ !contains(fromJSON(inputs.hooks-runs-on || inputs.runs-on), 'self-hosted') }}
           cache-dependency-path: ${{ format('{0}/go.sum', join(fromJSON(inputs.components).go.*.dir, fromJSON('"/go.sum\n"'))) }}
 
-      # The jobs above restore the main scope, so this job fills every cache
-      # they read. It builds what they build, warms what they warm, and
-      # compiles the tests without running them, which the go job does. A
-      # component that fails leaves its part of a cache unfilled, and the
-      # components after it still fill theirs.
       - name: Install uv
+        if: ${{ steps.main-head.outputs.current == 'true' }}
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.12.24"
 
       - name: Install Node for the hooks
-        if: ${{ join(fromJSON(inputs.hooks), '') != '' }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && (join(fromJSON(inputs.hooks), '') != '') }}
         uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -2139,7 +2159,7 @@ jobs:
       # Each module's go switches to the toolchain its go.mod names, as the
       # hooks job lets it. govulncheck is the go job's, at its pin.
       - name: Build each Go component and compile its tests
-        if: ${{ contains(fromJSON(inputs.stacks), 'go') }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && (contains(fromJSON(inputs.stacks), 'go')) }}
         continue-on-error: true
         env:
           COMPONENT_DIRS: ${{ join(fromJSON(inputs.components).go.*.dir, ' ') }}
@@ -2154,7 +2174,7 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
 
       - name: Sync each Python component's locked dependencies
-        if: ${{ contains(fromJSON(inputs.stacks), 'python') }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && (contains(fromJSON(inputs.stacks), 'python')) }}
         continue-on-error: true
         env:
           COMPONENT_DIRS: ${{ join(fromJSON(inputs.components).python.*.dir, ' ') }}
@@ -2172,7 +2192,7 @@ jobs:
       # each run analyzed. A finding is the hooks job's to report, not this
       # job's.
       - name: Install each hook's environment, and lint the Go code
-        if: ${{ join(fromJSON(inputs.hooks), '') != '' }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && (join(fromJSON(inputs.hooks), '') != '') }}
         continue-on-error: true
         env:
           HOOKS: ${{ join(fromJSON(inputs.hooks), ' ') }}
@@ -2190,7 +2210,7 @@ jobs:
       # because this job runs the repo's dependencies and hooks, and so holds
       # no token that could log in as the main scope's writer.
       - name: Pack the main scope's go-build cache
-        if: ${{ (!cancelled()) && (inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'go')) || (join(fromJSON(inputs.hooks), '') != '')) }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && ((!cancelled()) && (inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'go')) || (join(fromJSON(inputs.hooks), '') != ''))) }}
         uses: ./.reusable-workflows/.github/actions/cache-save
         with:
           registry: ${{ inputs.cache-registry }}
@@ -2199,7 +2219,7 @@ jobs:
           stage: pack
 
       - name: Pack the main scope's go-mod cache
-        if: ${{ (!cancelled()) && (inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'go')) || (join(fromJSON(inputs.hooks), '') != '')) }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && ((!cancelled()) && (inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'go')) || (join(fromJSON(inputs.hooks), '') != ''))) }}
         uses: ./.reusable-workflows/.github/actions/cache-save
         with:
           registry: ${{ inputs.cache-registry }}
@@ -2208,7 +2228,7 @@ jobs:
           stage: pack
 
       - name: Pack the main scope's uv cache
-        if: ${{ (!cancelled()) && (inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'python')) || (join(fromJSON(inputs.hooks), '') != '')) }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && ((!cancelled()) && (inputs.cache-registry != '') && ((contains(fromJSON(inputs.stacks), 'python')) || (join(fromJSON(inputs.hooks), '') != ''))) }}
         uses: ./.reusable-workflows/.github/actions/cache-save
         with:
           registry: ${{ inputs.cache-registry }}
@@ -2217,7 +2237,7 @@ jobs:
           stage: pack
 
       - name: Pack the main scope's pre-commit cache
-        if: ${{ (!cancelled()) && (inputs.cache-registry != '') && (join(fromJSON(inputs.hooks), '') != '') }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && ((!cancelled()) && (inputs.cache-registry != '') && (join(fromJSON(inputs.hooks), '') != '')) }}
         uses: ./.reusable-workflows/.github/actions/cache-save
         with:
           registry: ${{ inputs.cache-registry }}
@@ -2226,7 +2246,7 @@ jobs:
           stage: pack
 
       - name: Pack the main scope's golangci-lint cache
-        if: ${{ (!cancelled()) && (inputs.cache-registry != '') && ((join(fromJSON(inputs.hooks), '') != '') && (contains(fromJSON(inputs.stacks), 'go'))) }}
+        if: ${{ (steps.main-head.outputs.current == 'true') && ((!cancelled()) && (inputs.cache-registry != '') && ((join(fromJSON(inputs.hooks), '') != '') && (contains(fromJSON(inputs.stacks), 'go')))) }}
         uses: ./.reusable-workflows/.github/actions/cache-save
         with:
           registry: ${{ inputs.cache-registry }}
@@ -2237,8 +2257,9 @@ jobs:
   save-main-caches:
     name: "Save the main scope's caches"
     needs: warm-main-caches
-    # It pushes whatever the warm job packed, however that job ended.
-    if: ${{ !cancelled() && inputs.main-caches-only && inputs.cache-registry != '' && github.ref == 'refs/heads/main' }}
+    # It pushes whatever the warm job packed, however that job ended, where
+    # main was still at the run's commit when the warm job started.
+    if: ${{ !cancelled() && inputs.main-caches-only && inputs.cache-registry != '' && github.ref == 'refs/heads/main' && needs.warm-main-caches.outputs.filled == 'true' }}
     runs-on: ${{ fromJSON(inputs.hooks-runs-on || inputs.runs-on) }}
     timeout-minutes: 30
     continue-on-error: true
