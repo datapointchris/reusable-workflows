@@ -49,21 +49,31 @@ cache_lock_files() {
 # computes the same tag from one commit, whatever directory it runs in. A file
 # a job writes, such as another checkout in the workspace, is not tracked and
 # does not move the tag.
+#
+# pre-commit's environments hold binaries built for the runner that filled
+# them, so a runner that is not X64 reads and writes a pre-commit archive of
+# its own, its tag ending in the runner's architecture.
 cache_tag() {
-  local pathspec files
+  local pathspec files tag
   pathspec=$(cache_lock_files "$1")
   if [ -z "$pathspec" ]; then
-    echo "$2"
-    return 0
+    tag=$2
+  else
+    files=$(git -C "$GITHUB_WORKSPACE" ls-files -- "$pathspec") || return 1
+    tag=$(
+      (
+        cd "$GITHUB_WORKSPACE" || exit 1
+        while IFS= read -r file; do
+          [ -n "$file" ] || continue
+          printf '%s  %s\n' "$(sha256sum <"$file" | cut -d' ' -f1)" "$file"
+        done < <(LC_ALL=C sort <<<"$files")
+      ) | sha256sum | cut -d' ' -f1
+    ) || return 1
   fi
-  files=$(git -C "$GITHUB_WORKSPACE" ls-files -- "$pathspec") || return 1
-  (
-    cd "$GITHUB_WORKSPACE" || exit 1
-    while IFS= read -r file; do
-      [ -n "$file" ] || continue
-      printf '%s  %s\n' "$(sha256sum <"$file" | cut -d' ' -f1)" "$file"
-    done < <(LC_ALL=C sort <<<"$files")
-  ) | sha256sum | cut -d' ' -f1
+  if [ "$1" = pre-commit ] && [ "${RUNNER_ARCH:-X64}" != X64 ]; then
+    tag+=-$(tr '[:upper:]' '[:lower:]' <<<"$RUNNER_ARCH")
+  fi
+  echo "$tag"
 }
 
 # cache_scope <scope> fails for a word that cannot name a scope. homelab's
