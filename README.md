@@ -537,7 +537,11 @@ no list. So every list arrives as JSON.
   offers. XcodeGen and xcodebuild run on macOS alone, so an app's component
   names a macOS `runs-on`. A package's directory holds `Package.swift`, and
   its job runs `swift test`. A package listed twice, once with a macOS
-  `runs-on` and once without, is tested on both. Each swift job's name ends
+  `runs-on` and once without, is tested on both. `swift test` compiles no
+  code under `#if os(iOS)`. So where `Package.swift` declares iOS, the macOS
+  job also runs `xcodebuild build` for the iOS Simulator. It builds the
+  `<name>-Package` scheme where the package has several products, and
+  otherwise the package's own. Each swift job's name ends
   with its runner. In the hooks job, swift installs swift.org's Swift for the
   swift-format hook.
 - **The hooks job runs every hook in one step**, each in a log group of its
