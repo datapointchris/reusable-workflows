@@ -24,6 +24,10 @@ cleanup() {
 trap cleanup EXIT
 
 : "${RESULT:?names how the call ended}"
+if [ "$RESULT" != success ]; then
+  echo "::error::the static-site-release.yml call ended ${RESULT}"
+  exit 1
+fi
 : "${TAG:?names the scratch tag the call cut}"
 : "${VERSION:?names the version the call released}"
 : "${IMAGE:?names the pushed image by digest}"
@@ -40,10 +44,6 @@ expect() {
   echo "ok: $1 is '$3'"
 }
 
-if [ "$RESULT" != success ]; then
-  echo "::error::the static-site-release.yml call ended ${RESULT}"
-  exit 1
-fi
 expect "the second call's result" "${AGAIN_RESULT:-}" success
 expect "the second call's tag" "${AGAIN_TAG:-}" "$TAG"
 expect "the second call's image" "${AGAIN_IMAGE:-}" "$IMAGE"
