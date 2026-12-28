@@ -22,9 +22,9 @@ repository needs, written once and called with `uses:`. These workflows ship:
 - `docs-deploy.yml` builds a MkDocs site under a pinned uv and uploads it as
   the `site` artifact. On request it also pushes the site to the `gh-pages`
   branch.
-- `static-site-release.yml` releases a static site on every push: an image
-  that serves it with Caddy and a Pagefind index of its own, and signed
-  manifests that Flux applies.
+- `static-site-release.yml` releases a static site as an image that serves it
+  with Caddy and a Pagefind index of its own, and as signed manifests that
+  Flux applies.
 - `validate-stacks.yml` runs a repository's CI from the stacks, components and
   hooks its `validate.yml` passes in: one job per stack, the pre-commit hooks,
   and a scan for findings the change adds. forge renders it from the same
@@ -1047,7 +1047,7 @@ One job of a run prints it, and the step is skipped in every other job:
 | the same with `goreleaser: true` | `goreleaser`, once the binaries are up | `semver` | `semver` |
 | the same in stages | `semver` under `stage: publish` | `semver` under `stage: version` | `semver` under `stage: publish` |
 | `go-release-assets.yml` | `publish`, once every asset is up | the caller's version job | `publish` |
-| `static-site-release.yml` | `release`, once the commit is tagged | never, because every push releases | `release` |
+| `static-site-release.yml` | `release`, once the commit is tagged | never, because every commit takes a version | `release` |
 
 A re-run of a commit that is already released names that release again. A run
 under `noop` or `dry` prints nothing, and neither does a failed job.
@@ -1253,11 +1253,15 @@ The job builds the site as `docs-deploy.yml` does, indexes it, builds the
 image, pushes the manifests, signs them, and tags the commit
 `<tag-prefix>v<version>`.
 
-- **The version is `1.<first-parent commits on the release branch>.0`.** Each
-  push sorts above the one before, so a push that changes only content
-  releases. A run on any other ref fails before it builds, because its count
-  would claim a version the branch has not reached. `release-branch` names the
-  branch where it is not the default.
+- **The version is `1.<first-parent commits on the release branch>.0`.** A
+  later commit always takes a higher version, so a change to content alone
+  still releases. A run on any other ref fails before it builds, because its
+  count would claim a version the branch has not reached. `release-branch`
+  names the branch where it is not the default.
+- **Rewriting the release branch breaks the version order.** A commit that
+  counts to a version another commit took fails, because a published version
+  is never replaced. One that counts below the newest version publishes, and a
+  Flux source following the newest never applies it.
 - **Pagefind indexes the built site alone**, into `<site-path>/pagefind/`.
   Served under `prefix`, the bundle sits at `<prefix>pagefind/`. Pagefind takes
   a merged bundle's result URLs from the path before `pagefind/`. So a hub that
@@ -1265,8 +1269,9 @@ image, pushes the manifests, signs them, and tags the commit
   result under the prefix, and nothing strips the prefix in front of the site.
 - **The image is the pinned Caddy image with one layer added**: the site under
   `/srv/site<prefix>` and `/etc/caddy/Caddyfile`. crane appends the layer, so
-  the runner needs no Docker daemon. The layer's files carry the commit's time
-  and no owner, so a re-run builds the same digest.
+  the runner needs no Docker daemon. The build runs with `SOURCE_DATE_EPOCH`
+  at the commit's time, and the layer's files carry that time and no owner.
+  So a MkDocs site builds the same digest from the same commit on any day.
 - **Caddy serves on port 8080 and answers `/health`.** Hashed `.min.js` and
   `.min.css` bundles keep for a year, and every other path is revalidated on
   each load. A path with no file gets `<prefix>404.html` where the site has
@@ -1287,9 +1292,12 @@ image, pushes the manifests, signs them, and tags the commit
   `https://github.com/datapointchris/reusable-workflows/.github/workflows/static-site-release.yml@refs/tags/v1`.
   Its repository extension names the caller. A Flux source that verifies
   keylessly matches that identity in `matchOIDCIdentity`.
-- **A re-run sends the same bytes.** The manifests push is reproducible, and
-  the version tag is read before it is written. So a registry that grants only
-  `create` on the manifests accepts a re-run.
+- **A re-run pushes nothing that an earlier attempt pushed.** It first reads
+  `manifests:<version>` and `manifests:unsigned-<version>`. Where the version
+  is tagged, it only tags the commit. Where only the unsigned tag is there, it
+  signs and tags that digest, and keeps a signature that already verifies. So
+  a registry that grants only `create` on the manifests accepts a re-run on
+  any later day. A tag whose revision names another commit stops the run.
 - **A registry that takes a password from OpenBao** takes `registry`,
   `registry-username`, `openbao-registry-password`, `openbao-role` and
   `plain-http`, as `webapp-deploy.yml`'s inputs of the same names do. Its

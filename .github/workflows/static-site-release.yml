@@ -1,22 +1,28 @@
 name: static-site-release
 
 # Releases a static site as a Caddy image that serves it, and as manifests that
-# Flux applies. One push to the release branch is one release.
+# Flux applies. Each release takes the first-parent count at its commit. A push
+# left to a newer one releases nothing of its own.
 #
-# The version is 1.<first-parent commits on the release branch>.0, so every
-# push sorts above the last, whatever its commit message says. The build runs
-# the caller's build command, then indexes the built site alone with Pagefind,
-# so the bundle at <prefix>pagefind/ covers this site and nothing else.
+# The version is 1.<first-parent commits on the release branch>.0, so a later
+# commit always sorts above an earlier one, whatever its commit message says.
+# A rewritten release branch breaks that order. The build runs the caller's
+# build command, then indexes the built site alone with Pagefind, so the bundle
+# at <prefix>pagefind/ covers this site and nothing else.
 #
 # The image is the pinned Caddy image with one layer added: the site under
 # /srv/site<prefix> and a Caddyfile serving it on port 8080. crane appends the
-# layer, so no Docker daemon runs, and the same commit builds the same digest.
+# layer, so no Docker daemon runs.
 #
 # The manifests are a Deployment and a Service, pinned to the image's digest
 # and pushed with flux push artifact. They are pushed as unsigned-<version>,
 # signed by digest, and only then tagged <version>, so Flux following a semver
 # range never sees a version before its signature exists. The commit is then
 # tagged <tag-prefix>v<version>.
+#
+# A re-run reads what an earlier attempt pushed under the version before it
+# pushes anything. It then signs and tags what that attempt pushed, or only
+# tags the commit. A version that holds another commit is refused.
 
 on:
   workflow_call:
@@ -152,20 +158,27 @@ on:
         default: '"ubuntu-26.04"'
     outputs:
       version:
-        description: The version this run released, such as 1.1073.0.
+        description: >-
+          The version this commit counts to, such as 1.1073.0. It is set even
+          where a newer push takes the release, and image is then empty.
         value: ${{ jobs.release.outputs.version }}
       tag:
-        description: The commit's tag, <tag-prefix>v<version>.
+        description: >-
+          The tag this commit takes, <tag-prefix>v<version>. It is written only
+          where image is set.
         value: ${{ jobs.release.outputs.tag }}
       image:
         description: >-
-          The pushed image, as <registry-path>/web@sha256:<digest>. Empty where
-          a newer push takes the release.
+          The release's image, as <registry-path>/web@sha256:<digest>, which a
+          re-run reads from the attempt that pushed it. Empty where a newer
+          push takes the release.
         value: ${{ jobs.release.outputs.image }}
       manifests:
         description: >-
-          The pushed manifests, as <registry-path>/manifests@sha256:<digest>.
-          Empty where a newer push takes the release.
+          The release's manifests, as
+          <registry-path>/manifests@sha256:<digest>, which a re-run reads from
+          the attempt that pushed them. Empty where a newer push takes the
+          release.
         value: ${{ jobs.release.outputs.manifests }}
 
 # No permissions block, so the job holds what the calling job grants and
@@ -185,8 +198,8 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
-      image: ${{ steps.image.outputs.image }}
-      manifests: ${{ steps.manifests.outputs.manifests }}
+      image: ${{ steps.image.outputs.image || steps.published.outputs.image }}
+      manifests: ${{ steps.manifests.outputs.manifests || steps.published.outputs.manifests }}
     steps:
       # Every check runs before anything is fetched, so a wrong input fails in
       # seconds and names itself. The registry logins land in the job's own
@@ -303,12 +316,18 @@ jobs:
         with:
           version: "0.12.24"
 
+      # SOURCE_DATE_EPOCH is the commit's time. MkDocs stamps its build date in
+      # every page and in sitemap.xml, so without it two attempts on two days
+      # build two sites.
       - name: Build the site
         working-directory: ${{ inputs.directory }}
         env:
           UV_PYTHON: ${{ inputs.python }}
           BUILD_COMMAND: ${{ inputs.build-command }}
-        run: eval "$BUILD_COMMAND"
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          eval "$BUILD_COMMAND"
 
       # Each is pinned by version and by the SHA-256 its release publishes for
       # each linux asset, and a bump edits a tool's three lines together. The
@@ -394,7 +413,7 @@ jobs:
           pagefind_extended --site "$SITE_PATH"
 
       # The layer's files carry the commit's time and no owner, in name order,
-      # so the same commit builds the same layer. Caddy's ETag is the file's
+      # so the same site builds the same layer. Caddy's ETag is the file's
       # time and size, so each release's time also tells a browser that a page
       # of the same size changed.
       #
@@ -564,11 +583,62 @@ jobs:
           "$RUNNER_TEMP/with-openbao-login" --role "$OPENBAO_ROLE" \
             --secret "REGISTRY_PASSWORD=$REGISTRY_PASSWORD_LOCATION" -- bash -c "$write_login"
 
-      # The image is pushed under its version on every run, so a re-run moves
-      # the tag to the same digest it built.
+      # A re-run reads what an earlier attempt left under the version, so it
+      # pushes nothing twice. A registry that grants only create on the
+      # manifests refuses a second push even of the same bytes. state is new
+      # where nothing is there, pushed where unsigned-<version> is, and tagged
+      # where <version> is. Each tag must carry this commit's revision, which
+      # flux push writes as <version>@sha1:<commit>. A rewritten release branch
+      # counts a version that another commit took, and the run stops there.
+      - name: Read what an earlier attempt pushed under the version
+        id: published
+        if: steps.tip.outputs.superseded != 'true'
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}
+          MANIFESTS: ${{ steps.plan.outputs.manifests }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PLAIN_HTTP: ${{ inputs.plain-http }}
+        run: |
+          insecure=()
+          [ "$PLAIN_HTTP" != true ] || insecure=(--insecure)
+          # A registry answers a missing tag with MANIFEST_UNKNOWN, and a missing
+          # repository with NAME_UNKNOWN or a bare 404.
+          missing='MANIFEST_UNKNOWN|NAME_UNKNOWN|status code 404'
+          for tag in "$VERSION" "unsigned-$VERSION"; do
+            if digest=$(crane "${insecure[@]}" digest "$MANIFESTS:$tag" 2> "$RUNNER_TEMP/published.err"); then
+              revision=$(crane "${insecure[@]}" manifest "$MANIFESTS@$digest" |
+                jq -r '.annotations["org.opencontainers.image.revision"] // ""')
+              if [ "$revision" != "$VERSION@sha1:$GITHUB_SHA" ]; then
+                echo "::error::$MANIFESTS:$tag holds revision '$revision', not $GITHUB_SHA, and a published version is never replaced"
+                exit 1
+              fi
+              image=$(crane "${insecure[@]}" digest "$IMAGE:$VERSION") || {
+                echo "::error::$MANIFESTS:$tag is there and $IMAGE:$VERSION is not, though the image is pushed first"
+                exit 1
+              }
+              state=pushed
+              [ "$tag" != "$VERSION" ] || state=tagged
+              {
+                echo "state=$state"
+                echo "image=$IMAGE@$image"
+                echo "manifests=$MANIFESTS@$digest"
+              } >> "$GITHUB_OUTPUT"
+              echo "An earlier attempt left $MANIFESTS:$tag at $digest, so this run pushes nothing"
+              exit 0
+            elif ! grep -Eq "$missing" "$RUNNER_TEMP/published.err"; then
+              cat "$RUNNER_TEMP/published.err" >&2
+              echo "::error::reading $MANIFESTS:$tag failed, so whether an earlier attempt pushed it is unknown"
+              exit 1
+            fi
+          done
+          echo "state=new" >> "$GITHUB_OUTPUT"
+          echo "No attempt pushed $MANIFESTS:$VERSION or its unsigned tag yet"
+
+      # Only a run that finds nothing under the version pushes. Its version tag
+      # moves only over an image whose manifests never went out.
       - name: Push the image
         id: image
-        if: steps.tip.outputs.superseded != 'true'
+        if: steps.published.outputs.state == 'new'
         env:
           CADDY_IMAGE: docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
           PLATFORM: ${{ inputs.platform }}
@@ -599,13 +669,12 @@ jobs:
           echo "Image \`$IMAGE:$VERSION\` as \`$pushed\`" >> "$GITHUB_STEP_SUMMARY"
 
       # Pushed as manifests:unsigned-<version>, a tag that is no semver
-      # version. --reproducible makes a re-run send the same bytes for the
-      # same digest, which a registry granting only create on the manifests
-      # accepts. The source and revision travel in the artifact, and Flux
+      # version. --reproducible stamps no build time, so the digest follows
+      # the contents. The source and revision travel in the artifact, and Flux
       # reports them beside what it applied.
       - name: Push the manifests
         id: manifests
-        if: steps.tip.outputs.superseded != 'true'
+        if: steps.published.outputs.state == 'new'
         env:
           MANIFESTS: ${{ steps.plan.outputs.manifests }}
           IMAGE: ${{ steps.image.outputs.image }}
@@ -740,13 +809,17 @@ jobs:
       # The signing config names no services, so no entry goes to Rekor, which
       # is public. cosign refuses --tlog-upload=false whenever a signing config
       # is in play. The summary prints the key's public half, which a Flux
-      # source verifies against.
+      # source verifies against. A signature that already verifies is an
+      # earlier attempt's, and a second would rewrite its tag, which a
+      # registry granting only create refuses.
       - name: Sign the manifests with the transit key
-        if: steps.tip.outputs.superseded != 'true' && inputs.signing-key != ''
+        if: >-
+          (steps.published.outputs.state == 'new' || steps.published.outputs.state == 'pushed') &&
+          inputs.signing-key != ''
         env:
           OPENBAO_ROLE: ${{ inputs.openbao-role }}
           SIGNING_KEY: ${{ inputs.signing-key }}
-          ARTIFACT: ${{ steps.manifests.outputs.manifests }}
+          ARTIFACT: ${{ steps.manifests.outputs.manifests || steps.published.outputs.manifests }}
           PLAIN_HTTP: ${{ inputs.plain-http }}
         run: |
           sign=$(
@@ -758,9 +831,13 @@ jobs:
           insecure=()
           [ "$PLAIN_HTTP" != true ] || insecure=(--allow-http-registry --allow-insecure-registry)
           cosign public-key --key "$key" > "$work/key.pub"
-          cosign signing-config create --out "$work/signing-config.json"
-          cosign sign --key "$key" --signing-config "$work/signing-config.json" "${insecure[@]}" --yes "$ARTIFACT"
-          cosign verify --key "$work/key.pub" --insecure-ignore-tlog "${insecure[@]}" "$ARTIFACT" > /dev/null
+          if cosign verify --key "$work/key.pub" --insecure-ignore-tlog "${insecure[@]}" "$ARTIFACT" > /dev/null 2>&1; then
+            echo "$ARTIFACT already carries a signature by $SIGNING_KEY"
+          else
+            cosign signing-config create --out "$work/signing-config.json"
+            cosign sign --key "$key" --signing-config "$work/signing-config.json" "${insecure[@]}" --yes "$ARTIFACT"
+            cosign verify --key "$work/key.pub" --insecure-ignore-tlog "${insecure[@]}" "$ARTIFACT" > /dev/null
+          fi
           {
             echo "Signed \`$ARTIFACT\` with OpenBao transit key \`$SIGNING_KEY\`, and verified it against its public half:"
             echo '```'
@@ -774,20 +851,26 @@ jobs:
       # The certificate names this workflow at the ref the caller pinned, and
       # carries the caller's repository, which the verify checks too.
       - name: Sign the manifests keylessly
-        if: steps.tip.outputs.superseded != 'true' && inputs.signing-key == ''
+        if: >-
+          (steps.published.outputs.state == 'new' || steps.published.outputs.state == 'pushed') &&
+          inputs.signing-key == ''
         env:
-          ARTIFACT: ${{ steps.manifests.outputs.manifests }}
+          ARTIFACT: ${{ steps.manifests.outputs.manifests || steps.published.outputs.manifests }}
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
           PLAIN_HTTP: ${{ inputs.plain-http }}
         run: |
           insecure=()
           [ "$PLAIN_HTTP" != true ] || insecure=(--allow-http-registry --allow-insecure-registry)
-          cosign sign "${insecure[@]}" --yes "$ARTIFACT"
           identity="^${GITHUB_SERVER_URL//./\\.}/${WORKFLOW_REPOSITORY//./\\.}/\\.github/workflows/static-site-release\\.yml@"
-          cosign verify --certificate-identity-regexp "$identity" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
-            "${insecure[@]}" "$ARTIFACT" > /dev/null
+          verify=(cosign verify --certificate-identity-regexp "$identity"
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" "${insecure[@]}" "$ARTIFACT")
+          if "${verify[@]}" > /dev/null 2>&1; then
+            echo "$ARTIFACT already carries this workflow's signature"
+          else
+            cosign sign "${insecure[@]}" --yes "$ARTIFACT"
+            "${verify[@]}" > /dev/null
+          fi
           echo "Signed \`$ARTIFACT\` keylessly, as a workflow matching \`$identity\`" >> "$GITHUB_STEP_SUMMARY"
 
       # A signature belongs to the digest, so the version tag added here on the
@@ -798,9 +881,9 @@ jobs:
       # a registry granting only create refuses. So a re-run reads the tag
       # first, and only "manifest unknown" tags.
       - name: Tag the signed manifests with the version
-        if: steps.tip.outputs.superseded != 'true'
+        if: steps.published.outputs.state == 'new' || steps.published.outputs.state == 'pushed'
         env:
-          MANIFESTS: ${{ steps.manifests.outputs.manifests }}
+          MANIFESTS: ${{ steps.manifests.outputs.manifests || steps.published.outputs.manifests }}
           VERSION: ${{ steps.version.outputs.version }}
           PLAIN_HTTP: ${{ inputs.plain-http }}
         run: |
