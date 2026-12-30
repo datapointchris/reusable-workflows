@@ -808,8 +808,9 @@ jobs:
       # A login of its own, so the token it signs with was minted just before.
       # The signing config names no services, so no entry goes to Rekor, which
       # is public. cosign refuses --tlog-upload=false whenever a signing config
-      # is in play. The summary prints the key's public half, which a Flux
-      # source verifies against. A signature that already verifies is an
+      # is in play. The log and the summary print the key's public half, which
+      # a Flux source verifies against. The GitHub API serves a job's log and
+      # not its summary. A signature that already verifies is an
       # earlier attempt's, and a second would rewrite its tag, which a
       # registry granting only create refuses.
       - name: Sign the manifests with the transit key
@@ -843,7 +844,7 @@ jobs:
             echo '```'
             cat "$work/key.pub"
             echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           SIGNER
           )
           "$RUNNER_TEMP/with-openbao-login" --role "$OPENBAO_ROLE" -- bash -c "$sign"
