@@ -8,7 +8,7 @@ README says what each one does and what a caller writes.
 
 - `.github/workflows/python-semantic-release.yml`, `python-publish.yml`,
   `go-semantic-release.yml`, `go-release-assets.yml`, `image-build.yml`,
-  `delete-run-artifact.yml`, `docs-deploy.yml`, `static-site-release.yml`,
+  `delete-run-artifact.yml`, `static-site-release.yml`,
   `cross-platform.yml` and `webapp-deploy.yml` are the product. Each carries
   its inputs and outputs under `on.workflow_call`.
 - `.github/workflows/validate-stacks.yml` is the product too, and forge renders
@@ -29,9 +29,8 @@ README says what each one does and what a caller writes.
   fixtures.yml`, so this repository's own `validate.yml` runs never vouch for
   those jobs. It builds `tests/fixtures/image` through `image-build.yml` twice
   on each buildx driver, pushing to a fixture package on ghcr.io, which it
-  prunes. A third call checks `ref` and `context-artifact`. It builds
-  `tests/fixtures/docs` through `docs-deploy.yml`. On a branch it releases
-  the same fixture through `static-site-release.yml` to ghcr.io, under a
+  prunes. A third call checks `ref` and `context-artifact`. On a branch it
+  releases `tests/fixtures/docs` through `static-site-release.yml` to ghcr.io, under a
   prefix, packages of the run attempt's own and a scratch tag prefix. A second
   call releases the same commit again, as a re-run does.
   `tests/static-site-release-against-ghcr.sh` then checks the tag, the
@@ -178,13 +177,6 @@ on `tip` as well as its tag, so a superseded run pushes nothing.
 versioned by the commit, and a push refuses other bytes under a published
 version.
 
-`docs-deploy.yml`'s gh-pages push takes a narrower check instead. Its caller's
-`paths` filter starts no run for a later push that skips the docs. A push
-skipped because the branch moved would then never go out. So the step reads
-the commit that `gh-pages` last published, from gh-deploy's commit message. It
-skips only where GitHub's compare says that commit descends from its own. A
-re-run of an older run therefore leaves newer docs in place.
-
 A re-run finishing its own tag is not superseded. The step works that out from
 where the tags sit, never from `GITHUB_RUN_ATTEMPT`. A re-run after a failed
 gate is attempt 2 with no tag of its own.
@@ -243,10 +235,6 @@ where its tool is pinned:
   `cross-platform.yml` runs on macOS and Windows too, which that step does not
   download for. So it installs uv through setup-uv's `version`, which a
   regeneration rewrites from the toolchain declaration.
-- uv in `docs-deploy.yml` by the `version:` on its setup-uv step. A
-  regeneration rewrites that input to the declared uv, as it does in
-  `validate.yml`, so the docs build follows the declaration with no commit
-  by hand.
 - python-semantic-release by `--from python-semantic-release==<version>` on
   the `uv tool run` line of `python-semantic-release.yml`'s release step. Its
   dependencies resolve fresh from PyPI on each run.
@@ -262,8 +250,10 @@ where its tool is pinned:
 - Pagefind, crane, flux and cosign by the `<TOOL>_VERSION` lines of
   `static-site-release.yml`'s install step, each with its `<TOOL>_SHA256_X64`
   and `<TOOL>_SHA256_ARM64`. A bump edits a tool's three lines together.
-- uv in `static-site-release.yml` by the `version:` on its setup-uv step, which
-  a regeneration rewrites as it does `docs-deploy.yml`'s.
+- uv in `static-site-release.yml` by the `version:` on its setup-uv step. Each
+  regeneration rewrites that input to the declared uv, as it does in
+  `validate.yml`. So the site build follows the declaration with no commit by
+  hand.
 - The Caddy image every static site's image is built on, by the
   `CADDY_IMAGE` of `static-site-release.yml`'s image step, by version and the
   digest of its index.
@@ -271,8 +261,8 @@ where its tool is pinned:
   each Linux build against its `ORAS_SHA256_X64` or `ORAS_SHA256_ARM64`.
   `fixtures.yml` pushes and pulls through it on every branch push.
 
-A pin moves only in a commit here. `fixtures.yml` runs both release workflows,
-`docs-deploy.yml` and, on a branch, `static-site-release.yml` at their pins
+A pin moves only in a commit here. `fixtures.yml` runs both release workflows
+and, on a branch, `static-site-release.yml` at their pins
 before any caller sees them. It does not
 run `python-publish.yml`. `partial-publish.bats` runs that workflow's build and upload steps with the uv
 on PATH, not the pinned one. No test runs its `twine check` step. So try a new

@@ -19,9 +19,6 @@ repository needs, written once and called with `uses:`. These workflows ship:
 - `cross-platform.yml` runs a Go, Python or bash library's suite on each
   operating system and language version the caller names. Beside it, it
   cross-compiles Go, and builds and import-checks a Python package.
-- `docs-deploy.yml` builds a MkDocs site under a pinned uv and uploads it as
-  the `site` artifact. On request it also pushes the site to the `gh-pages`
-  branch.
 - `static-site-release.yml` releases a static site as an image that serves it
   with Caddy and a Pagefind index of its own, and as signed manifests that
   Flux applies.
@@ -129,9 +126,6 @@ The run stays green, and `gh release view` shows the previous release.
 | Why did the job go red after the tag was pushed | re-run the failed jobs | the tag the failed attempt pushed |
 | Does this library's suite pass on macOS, Windows and its language floor | `cross-platform.yml` | the caller's `os` and version lists |
 | Does a core module import without the extras | `cross-platform.yml`'s `core-modules` | the package installed alone at the floor |
-| How does a docs site reach the docs hub | `docs-deploy.yml`, `deploy-target: artifact` | the `site` artifact in the caller's run |
-| How does a docs site reach GitHub Pages | `deploy-target: gh-pages` | `mkdocs.yml` in `directory`, on the default branch |
-| Why did a docs run push nothing to GitHub Pages | the gh-pages step's notice | the commit `gh-pages` last published |
 | How does a static site reach a cluster as an image of its own | `static-site-release.yml` | the built site, and the caller's `registry-path` |
 | What version does this site get next | `static-site-release.yml`'s version step | the first-parent commits on the release branch |
 | How does a hub's search take in a site served under a prefix | the site's bundle at `<prefix>pagefind/` | the site alone, indexed by Pagefind in its release |
@@ -157,9 +151,6 @@ The called jobs run on the caller's runners, against the caller's checkout.
   or tag. Grant that scope and nothing else. A job asking for a scope the
   caller does not grant fails before it starts. `python-publish.yml` only reads
   the repository, so its calling job grants nothing beyond `contents: read`.
-  `docs-deploy.yml` asks for no scope itself. Under `deploy-target: gh-pages`
-  it pushes a branch, so that calling job grants `contents: write`. Under
-  `artifact` it only reads.
   `validate-stacks.yml`'s calling job grants `contents: read`,
   `actions: write`, `id-token: write` and `packages: read`. Its cancel jobs
   cancel the run once a job fails, and `already-passed` reads earlier runs.
@@ -1179,69 +1170,6 @@ that accepts `Push the deploy directory` and any name ending in
 Change the gate before the first caller switches. The redeploy walk accepts
 both forms. Renaming the deploy job breaks every receiver that reads it.
 
-## `docs-deploy.yml` — a MkDocs site built under a pinned uv, uploaded as `site`, and pushed to gh-pages on request
-
-```yaml
-# .github/workflows/deploy-docs.yml
-name: Deploy Docs
-
-on:
-  push:
-    branches: [main]
-    paths:                                     # every file the build reads
-      - docs/**
-      - mkdocs.yml
-      - pyproject.toml
-      - uv.lock
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: deploy-docs                           # two gh-pages pushes would race to force-push the branch
-  cancel-in-progress: false
-
-jobs:
-  docs:
-    uses: datapointchris/reusable-workflows/.github/workflows/docs-deploy.yml@v1
-    permissions:
-      contents: write                          # gh-pages pushes; artifact needs only read
-    with:
-      deploy-target: gh-pages                  # or artifact, which stops at the upload
-      python: "3.14"                           # set as UV_PYTHON; 3.13 by default
-      build-command: uv run --frozen --only-group docs mkdocs build --strict
-      runs-on: '["self-hosted","<label>"]'     # a pool, as JSON
-```
-
-The job checks out the caller, installs uv through setup-uv, and runs the build
-command in `directory`. It uploads `site-path` as the artifact `site`, kept for
-one day. The docs hub pulls it as soon as the run completes.
-
-- **`artifact` stops at the upload.** The docs hub pulls `site` from the
-  caller's run, which it finds by the caller's workflow path. So the artifact
-  name is fixed, and the caller's file keeps its path.
-- **`gh-pages` then runs `uv run --frozen mkdocs gh-deploy --force`, on the
-  default branch only.** A pull request's run, or a dispatch from another
-  branch, builds and uploads the site and leaves the public copy alone.
-- **A run never puts older docs back on `gh-pages`.** gh-deploy names the
-  commit it published in the branch's commit message. Where that commit
-  descends from the run's own, the step prints a notice and pushes nothing. So
-  re-running a failed job is safe after a newer run published. The caller's
-  concurrency group keeps two pushes from running at once.
-- **Any other `deploy-target` fails the run before checkout.** The input is a
-  string so that a later release can add a target without retyping it.
-- **Nothing is synced before the build command.** Its own `uv run` flags decide
-  what is installed. The default `--frozen` installs `uv.lock`'s default
-  groups. `--only-group docs` installs that group alone, and `--with mkdocs`
-  adds a tool outside the lock. The gh-pages push builds again under
-  `uv run --frozen`, so it needs mkdocs among the default groups.
-- **uv downloads the Python that `python` names where the runner has none.**
-  So a self-hosted runner needs no Python.
-
-A site served from an image of its own calls `static-site-release.yml`
-instead.
-
 ## `static-site-release.yml` — a static site in its own Caddy image, versioned by its commits, and released as signed manifests Flux applies
 
 ```yaml
@@ -1280,9 +1208,16 @@ jobs:
       tag-prefix: site/                        # where the repository's v tags are another release's
 ```
 
-The job builds the site as `docs-deploy.yml` does, indexes it, builds the
-image, pushes the manifests, signs them, and tags the commit
-`<tag-prefix>v<version>`.
+The job checks out the caller, installs uv through setup-uv, and runs the build
+command in `directory`. It then indexes the site, builds the image, pushes the
+manifests, signs them, and tags the commit `<tag-prefix>v<version>`.
+
+- **Nothing is synced before the build command.** Its own `uv run` flags decide
+  what is installed. The default `--frozen` installs `uv.lock`'s default
+  groups. `--only-group docs` installs that group alone, and `--with mkdocs`
+  adds a tool outside the lock.
+- **uv downloads the Python that `python` names where the runner has none.**
+  So a self-hosted runner needs no Python.
 
 - **The version is `1.<first-parent commits on the release branch>.0`.** A
   later commit always takes a higher version, so a change to content alone
@@ -1373,8 +1308,6 @@ job first downloads each asset, checks it against `checksums.txt`, and runs
 the Linux binary, which prints the tag's version. `delete-run-artifact.yml`
 then deletes the call's artifact, and a job fails where a copy remains.
 
-`docs-deploy.yml` builds the site under `tests/fixtures/docs`, and a job after it
-checks that the `site` artifact holds the page's `index.html`.
 `webapp-deploy.yml` pushes a fixture's deploy directory to ghcr.io twice, and
 its redeploy steps run in the bats suite against a stub of the Actions API and
 the webhook.

@@ -78,7 +78,7 @@ expect "the image's user" "$(docker inspect --format '{{.Config.User}}' "$IMAGE"
 
 site="http://127.0.0.1:8080${PREFIX}"
 expect "the status of ${PREFIX}" "$(curl -sS -o /dev/null -w '%{http_code}' "$site")" 200
-grep -q 'docs-deploy fixture' <<<"$(curl -fsS "$site")" || {
+grep -q 'static site fixture' <<<"$(curl -fsS "$site")" || {
   echo "::error::${PREFIX} does not serve the fixture's page"
   exit 1
 }

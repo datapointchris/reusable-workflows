@@ -316,36 +316,7 @@ jobs:
       directory: tests/fixtures/cross-platform/bash
       os: '["ubuntu-26.04","macos-latest"]'
 
-  # The calling job grants only contents: read, as every artifact caller does,
-  # so a job asking for more fails here first.
-  docs-deploy:
-    uses: ./.github/workflows/docs-deploy.yml
-    with:
-      deploy-target: artifact
-      directory: tests/fixtures/docs
-
-  # The fixture's one page builds to index.html at the site's root. An upload
-  # missing it means site-path and the build's output directory differ.
-  docs-deploy-site:
-    needs: docs-deploy
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: site
-          path: ${{ runner.temp }}/site
-
-      - name: Check the site artifact holds the fixture's index.html
-        env:
-          SITE: ${{ runner.temp }}/site
-        run: |
-          if [ ! -f "${SITE}/index.html" ]; then
-            echo "::error::the site artifact holds no index.html"
-            ls -la "$SITE"
-            exit 1
-          fi
-
-  # static-site-release.yml releases the same fixture under a prefix, as a site
+  # static-site-release.yml releases tests/fixtures/docs under a prefix, as a site
   # beside others on one host is served, on a scratch tag at this run's
   # commit. The image and the manifests go to ghcr.io, signed keylessly, as a
   # public caller's release goes. Each run attempt pushes to packages of its
