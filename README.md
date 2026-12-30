@@ -634,7 +634,17 @@ no list. So every list arrives as JSON.
   image manifest with one zstd tar layer of the directory's contents. A build
   cache's tag is its scope, and each save rewrites it. A module cache's tag is
   a hash of the lock files tracked in the caller's checkout, so a new lock
-  starts a new archive.
+  starts a new archive. The module caches are go-mod, uv and pre-commit.
+- **A save keeps a module cache's archive that its job restored, and pushes
+  nothing.** A repack of the same tree is never byte-identical. Each push of
+  an unchanged lock would upload a whole new layer, and leave the last one
+  untagged in the registry until its garbage collection. So the save reports
+  `kept` where the restore hit the tag that the save would write. The restore
+  names its hit as `<repository>:<tag>@<digest>` in `CI_CACHE_RESTORED_<TOOL>`,
+  such as `CI_CACHE_RESTORED_GO_MOD`, for the rest of the job. An archive then
+  holds what the first save of its lock packed. A module that a job fetches
+  beyond the lock reaches the archive once the lock changes. A build cache
+  gains what each build added, so its save always pushes.
 - **The restore downloads the layer whole and checks its digest before it
   unpacks.** The tree unpacks beside `<directory>/<tool>` and renames into
   place once whole. The tool's variable, such as `GOCACHE`, then points there
@@ -643,8 +653,8 @@ no list. So every list arrives as JSON.
   for another machine**, so the job runs cold. pre-commit reuses an installed
   environment without running it first. Each hook that runs a foreign binary
   then fails with an exec format error. The refused tree never reaches the
-  tool's directory, so main's next save writes a native archive over it under
-  the same tag. The check reads the header of each executable, `.so` and
+  tool's directory, and the restore names no hit. So main's next save writes a
+  native archive over it under the same tag. The check reads the header of each executable, `.so` and
   `.node` file in an environment (`<lang>env-*`), and leaves the hook repos'
   clones alone, because their source is the same on every machine. On a
   runner other than x86_64 or aarch64, it passes every tree.
@@ -663,10 +673,12 @@ no list. So every list arrives as JSON.
   that runs the tools filling a cache never holds the push login. The pack
   uploads the archive as a run artifact with one day's retention. The push
   downloads it, pushes it and deletes it, so its job needs `actions: write`.
-  Left empty, one step packs and pushes.
+  A kept archive hands on a marker in its place, so the push reports `kept`
+  too. Left empty, one step packs and pushes.
 - **Each writes one line to the job summary**: a hit, no archive, unreadable,
-  foreign, packed, saved, empty or refused. A hit, a pack or a save also gives the size
-  and the seconds it took. The `state` output carries the same word.
+  foreign, packed, kept, saved, empty or refused. A hit, a pack or a save also
+  gives the size and the seconds it took. The `state` output carries the same
+  word.
 
 `tests/cache-actions-against-zot.sh` runs both scripts against a Zot in
 Docker, with `tests/openbao-stub.py` standing in for OpenBao.

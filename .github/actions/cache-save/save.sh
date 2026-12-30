@@ -13,6 +13,18 @@
 # to the one shared workflow job that writes the scope, on the repo's main, so
 # any other job is refused there and pushes nothing.
 #
+# A module cache's archive that this job restored is kept, and nothing is
+# pushed. Its tag hashes the lock files, so the same tag means the archive
+# already holds what that lock fetches. A repack of the same tree is never
+# byte-identical, so pushing it would upload a whole new layer and leave the
+# last one untagged in the registry until its garbage collection. The restore
+# names its hit in the variable cache_restored_variable prints. A restore that
+# refused its archive, such as a pre-commit tree built for another machine,
+# names nothing, so the save writes the native archive over it. A build cache
+# gains what each build added, so it is always packed. A kept save's pack
+# stage hands on a marker in place of the archive, so its push stage reports
+# the keep too.
+#
 # A directory that is a link is never archived, because a link at a tool's
 # path leads into a cache that other jobs wrote. An empty directory is not
 # pushed, so a job that built nothing leaves the archive it found. None of
@@ -101,6 +113,24 @@ can_pack() {
   fi
 }
 
+# kept_archive prints the archive this job restored under the tag the save
+# would write, as <repository>:<tag>@<digest>. It fails for a build cache, and
+# where the job restored no archive of that tag.
+kept_archive() {
+  local name restored
+  [ -n "$(cache_lock_files "$tool")" ] || return 1
+  name=$(cache_restored_variable "$tool")
+  restored=${!name:-}
+  [ -n "$restored" ] && [ "${restored%@*}" = "$repository:$tag" ] || return 1
+  echo "$restored"
+}
+
+# kept_detail <restored> says why the save keeps the archive kept_archive printed.
+kept_detail() {
+  local digest=${1##*@}
+  echo "The packing job restored ${1%@*}, ${digest:7:12}, under the tag its lock files still hash to, so that archive stays and nothing is pushed."
+}
+
 # pack <into> writes the tool's archive to <into>/archive and its tag to
 # <into>/tag, or ends the save.
 pack() {
@@ -163,12 +193,21 @@ case $stage in
     if ! mkdir -p "$packed_dir" 2>/dev/null; then
       finish unreadable "$packed_dir could not be made to hold the archive."
     fi
+    if restored=$(kept_archive); then
+      detail=$(kept_detail "$restored")
+      echo "$detail" >"$packed_dir/kept"
+      finish kept "$detail"
+    fi
     work=$packed_dir
     pack "$packed_dir"
     work=''
     finish packed "$(cache_mib "$(stat -c %s "$packed_dir/archive")") MiB as $repository:$tag, packed in $packed s, for a job holding the push login to push."
     ;;
   push)
+    if [ -f "$packed_dir/kept" ]; then
+      work=$packed_dir
+      finish kept "$(<"$packed_dir/kept")"
+    fi
     if [ ! -f "$packed_dir/archive" ] || [ ! -f "$packed_dir/tag" ]; then
       finish empty "No packed archive reached $packed_dir, so the archive in the registry stays as it was."
     fi
@@ -178,6 +217,9 @@ case $stage in
     ;;
   '')
     can_pack
+    if restored=$(kept_archive); then
+      finish kept "$(kept_detail "$restored")"
+    fi
     can_log_in
     if ! work=$(mktemp -d "$root/.$tool-save.XXXXXX" 2>/dev/null); then
       work=''

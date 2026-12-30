@@ -5,9 +5,11 @@ description: >-
   ci-cache/<repo>/<scope>/<tool>:<tag>, one manifest holding one zstd tar
   layer. The push login comes from OpenBao, as role <repo>-ci-cache-<scope>,
   which admits only the shared workflow job that writes the scope. The job
-  that pushes needs id-token: write. A refused login, a registry that does not
-  answer, an empty directory or a stage past 120 s pushes nothing and passes.
-  Each save writes one line to the job's summary.
+  that pushes needs id-token: write. A module cache whose archive cache-restore
+  hit earlier in the job, under the tag the save would write, is kept: the
+  save pushes nothing. A refused login, a registry that does not answer, an
+  empty directory or a stage past 120 s pushes nothing and passes. Each save
+  writes one line to the job's summary.
 
 inputs:
   registry:
@@ -39,7 +41,7 @@ inputs:
 
 outputs:
   state:
-    description: "packed, saved, empty, refused or unreadable."
+    description: "packed, kept, saved, empty, refused or unreadable."
     value: ${{ steps.save.outputs.state }}
 
 runs:
@@ -65,11 +67,12 @@ runs:
         CACHE_STAGE: ${{ inputs.stage }}
       run: bash "$GITHUB_ACTION_PATH/save.sh"
 
-    # The archive is zstd already, so the upload stores it as it is. A re-run
+    # The archive is zstd already, so the upload stores it as it is. A kept
+    # archive hands on only its marker, so the push reports the keep. A re-run
     # of the job replaces its earlier attempt's copy. A failed upload leaves
     # the push nothing to push, and the job's other saves go on.
     - name: Upload the packed archive for the push
-      if: inputs.stage == 'pack' && steps.save.outputs.state == 'packed'
+      if: inputs.stage == 'pack' && (steps.save.outputs.state == 'packed' || steps.save.outputs.state == 'kept')
       continue-on-error: true
       uses: actions/upload-artifact@v7
       with:

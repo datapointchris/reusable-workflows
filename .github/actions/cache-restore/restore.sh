@@ -21,6 +21,10 @@
 # too. Its tree never reaches the tool's directory, so the save packs only what
 # this runner built and writes a native archive over it under the same tag.
 #
+# A hit names its archive in the variable cache_restored_variable prints, so
+# the save keeps a module cache's archive that this job restored. Every other
+# outcome sets that variable empty.
+#
 # The pull login is the two files CI_CACHE_PULL_USERNAME_FILE and
 # CI_CACHE_PULL_PASSWORD_FILE name. Where either is not a regular file, the
 # registry is read with no login.
@@ -52,9 +56,10 @@ repository=$(cache_repository "$scope" "$tool")
 base=$(cache_registry_url "$CACHE_REGISTRY")/v2/$repository
 
 # finish <state> <detail> removes the staging directory, leaves the tool its
-# directory, points its variable there, and reports how the restore went.
+# directory, points its variable there, names the archive it hit for the save,
+# and reports how the restore went.
 finish() {
-  local state=$1 detail=$2
+  local state=$1 detail=$2 restored=''
   if [ -n "$staging" ]; then cache_remove_tree "$staging"; fi
   if [ -L "$cache_dir" ]; then rm -f "$cache_dir"; fi
   if mkdir -p "$cache_dir" 2>/dev/null; then
@@ -64,6 +69,8 @@ finish() {
     state=unreadable
     detail="$detail $cache_dir could not be made, so $variable stays ${!variable:-unset}."
   fi
+  if [ "$state" = hit ]; then restored=$reference@$digest; fi
+  echo "$(cache_restored_variable "$tool")=$restored" >>"$GITHUB_ENV"
   cache_report restore "$tool" "$scope" "$state" "$detail"
   exit 0
 }

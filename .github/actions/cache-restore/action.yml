@@ -9,7 +9,10 @@ description: >-
   not answer, a pre-commit archive holding a binary built for another machine
   than the runner's, or a restore past 180 s leaves the tool a directory of the job's
   own and passes, so the job runs cold. A link at the tool's path goes, and a
-  directory already there keeps what the job wrote in it. Each restore writes one line to the
+  directory already there keeps what the job wrote in it. A hit names its
+  archive as <repository>:<tag>@<digest> in CI_CACHE_RESTORED_<TOOL>, such as
+  CI_CACHE_RESTORED_GO_MOD, for the rest of the job, so cache-save keeps a
+  module cache's archive the job restored. Each restore writes one line to the
   job's summary.
 
 inputs:

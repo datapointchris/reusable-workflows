@@ -11,8 +11,10 @@
 # as the main scope's archive, and restores it into an empty directory. It
 # checks the manifest's shape, which fleet's run pods read, that a save packed
 # in one job pushes from another, that a changed lock file misses, that a
-# pre-commit archive holding a binary built for another machine runs the job
-# cold, and that OpenBao's refusal of a pull request's identity pushes nothing. hanging-registry points
+# module cache's save keeps the archive its job restored and a build cache's
+# pushes again, that a pre-commit archive holding a binary built for another
+# machine runs the job cold and the next save writes over it, and that
+# OpenBao's refusal of a pull request's identity pushes nothing. hanging-registry points
 # a restore at tests/hanging-registry.py, which never finishes sending the
 # layer, and checks that the restore gives up at its deadline and runs cold.
 set -euo pipefail
@@ -79,6 +81,11 @@ wait_for_port() {
   echo "::error::the stand-in in $1 wrote no port" >&2
   return 1
 }
+
+# restored <variable> prints the last action's NAME=value line for the
+# variable a restore names its hit in, as GitHub hands it to the job's later
+# steps.
+restored() { grep "^$1=" "$work/last.env" | tail -n 1; }
 
 empty_dir() { [ -d "$1" ] && [ ! -L "$1" ] && [ -z "$(ls -A "$1")" ]; }
 env_names() { grep -qx "$1" "$work/last.env"; }
@@ -175,6 +182,8 @@ round_trip() {
   check "a restore into an empty root is a hit" is "$state" hit
   check "the restored cache holds every file the saved one held" \
     diff <(cd "$work/root/go-build" && find . | sort) <(cd "$work/fresh/go-build" && find . | sort)
+  action save go-build "$work/fresh" "${openbao[@]}" "$(restored CI_CACHE_RESTORED_GO_BUILD)"
+  check "a build cache the job restored is pushed again" is "$state" saved
 
   # A module cache is tagged by its lock files' hash, and Go writes it
   # read-only. validate-stacks packs it in a job that holds no push login and
@@ -197,9 +206,28 @@ round_trip() {
   action restore go-mod "$work/fresh" GITHUB_WORKSPACE="$workspace" "${login[@]}"
   check "the module cache restores under the same tag" is "$state" hit
   check "GOMODCACHE names it" env_names "GOMODCACHE=$work/fresh/go-mod"
+
+  # The push below holds no OpenBao, so a keep that tried to log in would
+  # report refused.
+  local kept_mod
+  kept_mod=$(restored CI_CACHE_RESTORED_GO_MOD)
+  check "the restore names its hit for the save" test -n "${kept_mod#*=}"
+  action save go-mod "$work/fresh" GITHUB_WORKSPACE="$workspace" CACHE_STAGE=pack "$kept_mod"
+  check "a pack of the module cache the job restored keeps it" is "$state" kept
+  check "and hands on a marker in place of an archive" \
+    test -s "$work/fresh/packed-archives/go-mod/kept" -a ! -e "$work/fresh/packed-archives/go-mod/archive"
+  action save go-mod "$work/fresh" CACHE_STAGE=push
+  check "the push stage keeps it with no login" is "$state" kept
+  check "and removes the marker" test ! -e "$work/fresh/packed-archives/go-mod"
+  action restore go-mod "$work/after-keep" GITHUB_WORKSPACE="$workspace" "${login[@]}"
+  check "the registry still holds the archive the job restored" is "$(restored CI_CACHE_RESTORED_GO_MOD)" "$kept_mod"
+
   echo 'example.com/m v1.0.1 h1:second=' >"$workspace/go.sum"
+  action save go-mod "$work/fresh" GITHUB_WORKSPACE="$workspace" CACHE_STAGE=pack "$kept_mod"
+  check "a job that changed go.sum since its restore packs the new lock's archive" is "$state" packed
   action restore go-mod "$work/changed-lock" GITHUB_WORKSPACE="$workspace" "${login[@]}"
   check "a changed go.sum finds no archive" is "$state" no-archive
+  check "and names no hit" is "$(restored CI_CACHE_RESTORED_GO_MOD)" CI_CACHE_RESTORED_GO_MOD=
 
   # pre-commit's environments hold the binaries its hooks run, and an archive
   # packed on another machine once reached runners under their own tag.
@@ -210,6 +238,8 @@ round_trip() {
   action save pre-commit "$work/root" "${openbao[@]}"
   action restore pre-commit "$work/native" "${login[@]}"
   check "a pre-commit archive of this machine's binaries is a hit" is "$state" hit
+  action save pre-commit "$work/native" "${openbao[@]}" "$(restored CI_CACHE_RESTORED_PRE_COMMIT)"
+  check "a save in one step keeps the pre-commit archive the job restored" is "$state" kept
   { printf '\x7fELF\x02\x01\x01' && head -c 11 /dev/zero && printf '%b\0' "\\x$foreign" && head -c 2048 /dev/zero; } >"$hook_bin/foreign-hook"
   chmod +x "$hook_bin/foreign-hook"
   action save pre-commit "$work/root" "${openbao[@]}"
@@ -217,6 +247,14 @@ round_trip() {
   check "one holding a binary built for another machine is foreign" is "$state" foreign
   check "and the job installs its hooks in an empty directory" empty_dir "$work/foreign/pre-commit"
   check "PRE_COMMIT_HOME names it" env_names "PRE_COMMIT_HOME=$work/foreign/pre-commit"
+  local refused_hooks
+  refused_hooks=$(restored CI_CACHE_RESTORED_PRE_COMMIT)
+  mkdir -p "$work/foreign/pre-commit/repo1/golangenv-default/bin"
+  cp "$(type -P true)" "$work/foreign/pre-commit/repo1/golangenv-default/bin/native-hook"
+  action save pre-commit "$work/foreign" "${openbao[@]}" "$refused_hooks"
+  check "the save after a foreign restore pushes the native archive over it" is "$state" saved
+  action restore pre-commit "$work/native-again" "${login[@]}"
+  check "which the next restore hits" is "$state" hit
 
   local before after
   before=$(curl -sS -u "$pull:$pull_password" -I -H 'Accept: application/vnd.oci.image.manifest.v1+json' \

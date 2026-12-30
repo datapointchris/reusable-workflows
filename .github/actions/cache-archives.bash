@@ -148,6 +148,15 @@ cache_push_login() {
   echo "github/data/${repo,,}/ci-cache-$1/oci-artifacts"
 }
 
+# cache_restored_variable <tool> prints the variable a restore names its hit
+# in for the rest of the job, as <repository>:<tag>@<digest>. A restore that
+# hit nothing sets it empty. The save reads it to keep a module cache's
+# archive that its job restored.
+cache_restored_variable() {
+  local name=${1^^}
+  echo "CI_CACHE_RESTORED_${name//-/_}"
+}
+
 # cache_packed_directory <root> <tool> prints where a save's pack stage leaves
 # the archive and its tag, for its push stage to read. The name is no tool's,
 # so it sits beside the tools' directories.
@@ -190,7 +199,7 @@ cache_remove_tree() {
 cache_report() {
   local verb=$1 tool=$2 scope=$3 state=$4 detail=$5 level=notice
   case $state in
-    hit | saved | packed) level='' ;;
+    hit | saved | packed | kept) level='' ;;
     unreadable | refused | foreign) level=warning ;;
   esac
   if [ -n "${GITHUB_OUTPUT:-}" ]; then
