@@ -1321,8 +1321,18 @@ image, pushes the manifests, signs them, and tags the commit
   the Flux source verifies against. With no key, cosign signs keylessly. The
   certificate then names this file at the ref the caller pinned, as
   `https://github.com/datapointchris/reusable-workflows/.github/workflows/static-site-release.yml@refs/tags/v1`.
-  Its repository extension names the caller. A Flux source that verifies
-  keylessly matches that identity in `matchOIDCIdentity`.
+  Its repository extension names the caller.
+- **A keyless certificate from this file says nothing about the caller's
+  branch.** When a run on another branch of the caller passes that branch as
+  `release-branch`, the run earns the same certificate. So a Flux source never
+  trusts this file's identity alone. The caller adds a job after this one, in
+  its own workflow file, with `id-token: write`. That job signs the `manifests`
+  output with `cosign sign --yes`. Its certificate names the caller's file and
+  ref, as
+  `https://github.com/<owner>/<repo>/.github/workflows/<file>@refs/heads/main`.
+  No run on another branch can earn that identity. The Flux source matches it
+  in `matchOIDCIdentity`, and keeps its last verified release until that job
+  ends.
 - **A re-run pushes nothing that an earlier attempt pushed.** It first reads
   `manifests:<version>` and `manifests:unsigned-<version>`. Where the version
   is tagged, it only tags the commit. Where only the unsigned tag is there, it
