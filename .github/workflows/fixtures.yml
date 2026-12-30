@@ -345,6 +345,108 @@ jobs:
             exit 1
           fi
 
+  # static-site-release.yml releases the same fixture under a prefix, as a site
+  # beside others on one host is served, on a scratch tag at this run's
+  # commit. The image and the manifests go to ghcr.io, signed keylessly, as a
+  # public caller's release goes. Each run attempt pushes to packages of its
+  # own, because the version counts commits, and an amended branch or a sibling
+  # at the same depth counts the same one. It runs only on a branch, so main's
+  # release run writes nothing before it cuts a version. It waits for
+  # validate-stacks, whose cancel jobs would otherwise stop it between tagging
+  # and deleting.
+  static-site-release:
+    needs: validate-stacks
+    if: github.ref != 'refs/heads/main'
+    uses: ./.github/workflows/static-site-release.yml
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+    with:
+      registry-path: ghcr.io/${{ github.repository }}/static-site-fixture/r${{ github.run_id }}-${{ github.run_attempt }}
+      run-as-user: 65532
+      name: static-site-fixture
+      prefix: /static-site-fixture/
+      directory: tests/fixtures/docs
+      tag-prefix: static-site-fixture/${{ github.run_id }}-${{ github.run_attempt }}/
+      release-branch: ${{ github.ref_name }}
+
+  # The same call again, as a re-run of a released commit runs. It finds the
+  # version tagged, pushes nothing, and names the same release.
+  static-site-release-again:
+    needs: static-site-release
+    if: github.ref != 'refs/heads/main'
+    uses: ./.github/workflows/static-site-release.yml
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+    with:
+      registry-path: ghcr.io/${{ github.repository }}/static-site-fixture/r${{ github.run_id }}-${{ github.run_attempt }}
+      run-as-user: 65532
+      name: static-site-fixture
+      prefix: /static-site-fixture/
+      directory: tests/fixtures/docs
+      tag-prefix: static-site-fixture/${{ github.run_id }}-${{ github.run_attempt }}/
+      release-branch: ${{ github.ref_name }}
+
+  static-site-release-check:
+    needs: [static-site-release, static-site-release-again]
+    if: ${{ !cancelled() && github.ref != 'refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the tag, the manifests and the served site, then delete the tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESULT: ${{ needs.static-site-release.result }}
+          TAG_PREFIX: static-site-fixture/${{ github.run_id }}-${{ github.run_attempt }}/
+          TAG: ${{ needs.static-site-release.outputs.tag }}
+          VERSION: ${{ needs.static-site-release.outputs.version }}
+          IMAGE: ${{ needs.static-site-release.outputs.image }}
+          MANIFESTS: ${{ needs.static-site-release.outputs.manifests }}
+          AGAIN_RESULT: ${{ needs.static-site-release-again.result }}
+          AGAIN_TAG: ${{ needs.static-site-release-again.outputs.tag }}
+          AGAIN_IMAGE: ${{ needs.static-site-release-again.outputs.image }}
+          AGAIN_MANIFESTS: ${{ needs.static-site-release-again.outputs.manifests }}
+          PREFIX: /static-site-fixture/
+          RUN_AS_USER: 65532
+        run: tests/static-site-release-against-ghcr.sh
+
+  # The run attempt's two packages hold its release alone, so it deletes them
+  # whole once the check ends, whatever its result. A package goes whole
+  # because GitHub refuses to delete a package's last tagged version.
+  static-site-release-delete-packages:
+    needs: static-site-release-check
+    if: always() && github.ref != 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+    steps:
+      - name: Delete the run attempt's fixture packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGES: static-site-fixture/r${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          for name in web manifests; do
+            package=$(jq -rn --arg name "${GITHUB_REPOSITORY#*/}/$PACKAGES/$name" '$name | @uri')
+            if gh api -X DELETE "/users/$OWNER/packages/container/$package" 2> "$RUNNER_TEMP/delete.err"; then
+              echo "Deleted $PACKAGES/$name"
+            elif grep -q 'HTTP 404' "$RUNNER_TEMP/delete.err"; then
+              echo "$PACKAGES/$name was never pushed"
+            else
+              cat "$RUNNER_TEMP/delete.err" >&2
+              exit 1
+            fi
+          done
+
   # delete-run-artifact.yml on what staged-build kept, once its last reader
   # passed. On a branch that reader is finish-against-github. On main that job
   # skips by its own if, and nothing reads the artifact.

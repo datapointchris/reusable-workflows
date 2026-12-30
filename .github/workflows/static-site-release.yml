@@ -1,0 +1,946 @@
+name: static-site-release
+
+# Releases a static site as a Caddy image that serves it, and as manifests that
+# Flux applies. Each release takes the first-parent count at its commit. A push
+# left to a newer one releases nothing of its own.
+#
+# The version is 1.<first-parent commits on the release branch>.0, so a later
+# commit always sorts above an earlier one, whatever its commit message says.
+# A rewritten release branch breaks that order. The build runs the caller's
+# build command, then indexes the built site alone with Pagefind, so the bundle
+# at <prefix>pagefind/ covers this site and nothing else.
+#
+# The image is the pinned Caddy image with one layer added: the site under
+# /srv/site<prefix> and a Caddyfile serving it on port 8080. crane appends the
+# layer, so no Docker daemon runs.
+#
+# The manifests are a Deployment and a Service, pinned to the image's digest
+# and pushed with flux push artifact. They are pushed as unsigned-<version>,
+# signed by digest, and only then tagged <version>, so Flux following a semver
+# range never sees a version before its signature exists. The commit is then
+# tagged <tag-prefix>v<version>.
+#
+# A re-run reads what an earlier attempt pushed under the version before it
+# pushes anything. It then signs and tags what that attempt pushed, or only
+# tags the commit. A version that holds another commit is refused.
+
+on:
+  workflow_call:
+    inputs:
+      registry-path:
+        description: >-
+          Where the release goes, as a registry path with no tag, such as
+          ghcr.io/<owner>/<repo> or <host:port>/<site>. The image goes to
+          <registry-path>/web and the manifests to <registry-path>/manifests.
+        type: string
+        required: true
+      run-as-user:
+        description: >-
+          The uid the image's USER and the pod's runAsUser name, which is also
+          its group. Caddy writes only to /data and /config, which the
+          Deployment mounts as emptyDirs.
+        type: number
+        required: true
+      name:
+        description: >-
+          The Deployment's and Service's name, and app.kubernetes.io/name on
+          the pod. Empty takes the repository's name. Sites that share a
+          namespace each take their own.
+        type: string
+        default: ""
+      prefix:
+        description: >-
+          The URL path the site is served under: / for a site at its host's
+          root, /<name>/ for one beside others on one host. The image holds
+          the site under /srv/site<prefix>, so a request reaches it with its
+          path unchanged, and nothing in front strips the prefix.
+        type: string
+        default: /
+      image-pull-secret:
+        description: >-
+          The Secret the pod pulls its image with, in the namespace Flux
+          applies the manifests to. Empty pulls with none, as a public image
+          needs.
+        type: string
+        default: ""
+      plain-http:
+        description: >-
+          Speak plain HTTP to the registry, as a homelab registry serves.
+        type: boolean
+        default: false
+      registry:
+        description: >-
+          A registry, as host:port, that the push logs in to with a password
+          from OpenBao. Empty logs in to ghcr.io with the job's token where
+          registry-path is there, and to nothing otherwise.
+        type: string
+        default: ""
+      registry-username:
+        description: The account that pushes to registry.
+        type: string
+        default: ""
+      openbao-registry-password:
+        description: >-
+          Where OpenBao holds that account's password, as <path>#<field>, such
+          as github/data/<repo>/oci-artifacts#password.
+        type: string
+        default: ""
+      openbao-role:
+        description: >-
+          The OpenBao role the job logs in as, to read the registry password
+          and to sign with signing-key.
+        type: string
+        default: ""
+      signing-key:
+        description: >-
+          The OpenBao transit key cosign signs the manifests with, writing no
+          transparency log entry. Empty signs keylessly with the job's GitHub
+          identity, which records the signature in Sigstore's public log.
+        type: string
+        default: ""
+      tag-prefix:
+        description: >-
+          What goes before v<version> in the commit's tag, such as docs/ in a
+          repository whose v tags belong to another release.
+        type: string
+        default: ""
+      release-branch:
+        description: >-
+          The branch whose first-parent commits the version counts. Empty takes
+          the repository's default branch. A run on any other ref fails before
+          it builds, because its count would claim a version the branch has not
+          reached.
+        type: string
+        default: ""
+      content-security-policy:
+        description: >-
+          The Content-Security-Policy header Caddy sends. The default lets a
+          Material for MkDocs site load Google Fonts, run Pagefind's WebAssembly
+          and its worker, and reach nothing off its own origin.
+        type: string
+        default: >-
+          default-src 'self'; img-src 'self' data:; style-src 'self'
+          'unsafe-inline' https://fonts.googleapis.com; font-src 'self'
+          https://fonts.gstatic.com; script-src 'self' 'unsafe-inline'
+          'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self';
+          frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+      platform:
+        description: The platform of the Caddy image the site's layer goes onto.
+        type: string
+        default: linux/amd64
+      python:
+        description: >-
+          The Python the site builds under, set as UV_PYTHON. uv downloads it
+          where the runner has none.
+        type: string
+        default: "3.13"
+      build-command:
+        description: >-
+          The command that builds the site, run in directory with uv on PATH.
+          Nothing is synced before it, so its own `uv run` flags decide what is
+          installed.
+        type: string
+        default: uv run --frozen mkdocs build --strict
+      directory:
+        description: Where the build command runs.
+        type: string
+        default: "."
+      site-path:
+        description: Where the build command writes the site, relative to directory.
+        type: string
+        default: site/
+      runs-on:
+        description: >-
+          A Linux runner, as JSON: '"ubuntu-26.04"', or
+          '["self-hosted","<label>"]' for a pool. A homelab registry needs a
+          runner on its network.
+        type: string
+        default: '"ubuntu-26.04"'
+    outputs:
+      version:
+        description: >-
+          The version this commit counts to, such as 1.1073.0. It is set even
+          where a newer push takes the release, and image is then empty.
+        value: ${{ jobs.release.outputs.version }}
+      tag:
+        description: >-
+          The tag this commit takes, <tag-prefix>v<version>. It is written only
+          where image is set.
+        value: ${{ jobs.release.outputs.tag }}
+      image:
+        description: >-
+          The release's image, as <registry-path>/web@sha256:<digest>, which a
+          re-run reads from the attempt that pushed it. Empty where a newer
+          push takes the release.
+        value: ${{ jobs.release.outputs.image }}
+      manifests:
+        description: >-
+          The release's manifests, as
+          <registry-path>/manifests@sha256:<digest>, which a re-run reads from
+          the attempt that pushed them. Empty where a newer push takes the
+          release.
+        value: ${{ jobs.release.outputs.manifests }}
+
+# No permissions block, so the job holds what the calling job grants and
+# nothing more: contents: write for the tag, id-token: write for OpenBao or a
+# keyless signature, and packages: write to push to ghcr.io.
+
+jobs:
+  release:
+    name: Release the site
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    # A registry that takes the connection and never answers fails the job
+    # here, rather than at Actions' six-hour default.
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      image: ${{ steps.image.outputs.image || steps.published.outputs.image }}
+      manifests: ${{ steps.manifests.outputs.manifests || steps.published.outputs.manifests }}
+    steps:
+      # Every check runs before anything is fetched, so a wrong input fails in
+      # seconds and names itself. The registry logins land in the job's own
+      # directory rather than the runner's, so nothing after the job reads
+      # them.
+      - name: Check the inputs, and work out the paths and the login
+        id: plan
+        env:
+          REGISTRY_PATH: ${{ inputs.registry-path }}
+          RUN_AS_USER: ${{ inputs.run-as-user }}
+          NAME: ${{ inputs.name }}
+          PREFIX: ${{ inputs.prefix }}
+          IMAGE_PULL_SECRET: ${{ inputs.image-pull-secret }}
+          REGISTRY: ${{ inputs.registry }}
+          REGISTRY_USERNAME: ${{ inputs.registry-username }}
+          REGISTRY_PASSWORD_LOCATION: ${{ inputs.openbao-registry-password }}
+          OPENBAO_ROLE: ${{ inputs.openbao-role }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+          RELEASE_BRANCH: ${{ inputs.release-branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CONTENT_SECURITY_POLICY: ${{ inputs.content-security-policy }}
+        run: |
+          failed=false
+          fail() {
+            echo "::error::$1"
+            failed=true
+          }
+
+          if [[ ! $REGISTRY_PATH =~ ^[a-z0-9][a-z0-9.-]*(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+$ ]]; then
+            fail "registry-path is '$REGISTRY_PATH', where a registry path with no tag, such as ghcr.io/<owner>/<repo>, was expected"
+          fi
+          if [[ ! $RUN_AS_USER =~ ^[1-9][0-9]{0,9}$ ]] || [ "$RUN_AS_USER" -gt 2147483647 ]; then
+            fail "run-as-user is '$RUN_AS_USER', where a uid from 1 to 2147483647 was expected"
+          fi
+          name=${NAME:-${GITHUB_REPOSITORY#*/}}
+          if [[ ! $name =~ ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+            fail "name '$name' is no Service name: lower-case letters, digits and hyphens, starting with a letter, up to 63"
+          fi
+          if [[ ! $PREFIX =~ ^/([a-z0-9][a-z0-9._-]*/)*$ ]]; then
+            fail "prefix is '$PREFIX', where / or /<segment>/ was expected"
+          fi
+          if [ -n "$IMAGE_PULL_SECRET" ] && [[ ! $IMAGE_PULL_SECRET =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]]; then
+            fail "image-pull-secret '$IMAGE_PULL_SECRET' is no Secret name"
+          fi
+          if [[ ! $TAG_PREFIX =~ ^([A-Za-z0-9][A-Za-z0-9._/-]*)?$ ]] || [[ $TAG_PREFIX == *..* ]]; then
+            fail "tag-prefix '$TAG_PREFIX' would not make a tag name"
+          fi
+          if [[ $CONTENT_SECURITY_POLICY == *'"'* ]] || [[ $CONTENT_SECURITY_POLICY == *$'\n'* ]] || [ -z "$CONTENT_SECURITY_POLICY" ]; then
+            fail "content-security-policy must be one line with no double quote, because the Caddyfile quotes it"
+          fi
+
+          branch=${RELEASE_BRANCH:-$DEFAULT_BRANCH}
+          if [ -z "$branch" ]; then
+            fail "the event names no default branch, so release-branch must name the branch to count"
+          elif [ "$GITHUB_REF" != "refs/heads/$branch" ]; then
+            fail "this run is on $GITHUB_REF, and only refs/heads/$branch releases, because the version counts its commits"
+          fi
+
+          if [ -n "$REGISTRY" ]; then
+            login=openbao
+            [[ $REGISTRY_PATH == "$REGISTRY"/* ]] ||
+              fail "registry-path $REGISTRY_PATH is not on registry $REGISTRY, so the login would not reach the push"
+            [ -n "$REGISTRY_USERNAME" ] || fail "a push to $REGISTRY needs registry-username"
+            [[ $REGISTRY_PASSWORD_LOCATION =~ ^[^#]+#.+$ ]] ||
+              fail "a push to $REGISTRY needs openbao-registry-password as <path>#<field>"
+          elif [ "${REGISTRY_PATH%%/*}" = ghcr.io ]; then
+            login=github
+          else
+            login=none
+          fi
+          if { [ "$login" = openbao ] || [ -n "$SIGNING_KEY" ]; } && [ -z "$OPENBAO_ROLE" ]; then
+            fail "reading the registry password or signing with signing-key needs openbao-role"
+          fi
+
+          [ "$failed" = false ] || exit 1
+
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/static-site-release-docker" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/static-site-release-docker"
+          echo '{}' > "$RUNNER_TEMP/static-site-release-docker/config.json"
+          {
+            echo "name=$name"
+            echo "branch=$branch"
+            echo "login=$login"
+            echo "image=$REGISTRY_PATH/web"
+            echo "manifests=$REGISTRY_PATH/manifests"
+          } >> "$GITHUB_OUTPUT"
+
+      # The whole first-parent history, because the version counts it.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Count the release branch's commits into the version
+        id: version
+        env:
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+        run: |
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::error::the checkout is at $head, not the run's commit $GITHUB_SHA"
+            exit 1
+          fi
+          version="1.$(git rev-list --count --first-parent HEAD).0"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_PREFIX}v$version" >> "$GITHUB_OUTPUT"
+          echo "This commit releases $version as ${TAG_PREFIX}v$version"
+
+      # A regeneration rewrites setup-uv's version to the declared uv, as it
+      # does in validate.yml.
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.12.24"
+
+      # SOURCE_DATE_EPOCH is the commit's time. MkDocs stamps its build date in
+      # every page and in sitemap.xml, so without it two attempts on two days
+      # build two sites.
+      - name: Build the site
+        working-directory: ${{ inputs.directory }}
+        env:
+          UV_PYTHON: ${{ inputs.python }}
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          eval "$BUILD_COMMAND"
+
+      # Each is pinned by version and by the SHA-256 its release publishes for
+      # each linux asset, and a bump edits a tool's three lines together. The
+      # download reads the runner's release mirror first where DOWNLOAD_MIRROR
+      # names one, and github.com where it names none or the mirror fails.
+      # Pagefind is its extended build, which also segments Chinese, Japanese
+      # and Korean text.
+      - name: Install Pagefind, crane, flux and cosign
+        env:
+          PAGEFIND_VERSION: 1.6.0
+          PAGEFIND_SHA256_X64: 20a992fd64af2ee4fbf39b99245a1135303b6813f79af7ac72a5e27247919b07
+          PAGEFIND_SHA256_ARM64: 46bc248d9b9fa361044d90d7adce4e7fb42156da5256c16da3c7ca6fbc15c9eb
+          CRANE_VERSION: 0.22.1
+          CRANE_SHA256_X64: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+          CRANE_SHA256_ARM64: 898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110
+          FLUX_VERSION: 2.10.2
+          FLUX_SHA256_X64: bb8d4e122bbd22224ecbbd519e0ef65d74e2468410f4293ad56926d1db769544
+          FLUX_SHA256_ARM64: 08465ab8689552fa14cf595e83ce643f2a8576eb8b01251d7d7e5604302a82c6
+          COSIGN_VERSION: 3.1.7
+          COSIGN_SHA256_X64: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
+          COSIGN_SHA256_ARM64: c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977
+        run: |
+          download_release_asset() {
+            if [ -n "${DOWNLOAD_MIRROR:-}" ] &&
+              curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$DOWNLOAD_MIRROR/${2#https://}"; then
+              return
+            fi
+            curl -fsSL --retry 5 --retry-delay 20 -o "$1" "$2"
+          }
+
+          case "$RUNNER_ARCH" in
+            X64)
+              pagefind_arch=x86_64 crane_arch=x86_64 arch=amd64
+              pagefind_sha256=$PAGEFIND_SHA256_X64 crane_sha256=$CRANE_SHA256_X64
+              flux_sha256=$FLUX_SHA256_X64 cosign_sha256=$COSIGN_SHA256_X64
+              ;;
+            ARM64)
+              pagefind_arch=aarch64 crane_arch=arm64 arch=arm64
+              pagefind_sha256=$PAGEFIND_SHA256_ARM64 crane_sha256=$CRANE_SHA256_ARM64
+              flux_sha256=$FLUX_SHA256_ARM64 cosign_sha256=$COSIGN_SHA256_ARM64
+              ;;
+            *)
+              echo "::error::no Pagefind, crane, flux or cosign build is pinned for runner architecture ${RUNNER_ARCH}"
+              exit 1
+              ;;
+          esac
+
+          dir="$RUNNER_TEMP/static-site-release-bin"
+          mkdir -p "$dir"
+          download_release_asset "$RUNNER_TEMP/pagefind.tar.gz" \
+            "https://github.com/Pagefind/pagefind/releases/download/v$PAGEFIND_VERSION/pagefind_extended-v$PAGEFIND_VERSION-$pagefind_arch-unknown-linux-musl.tar.gz"
+          echo "$pagefind_sha256  $RUNNER_TEMP/pagefind.tar.gz" | sha256sum -c --quiet -
+          tar -xzf "$RUNNER_TEMP/pagefind.tar.gz" -C "$dir" pagefind_extended
+
+          download_release_asset "$RUNNER_TEMP/crane.tar.gz" \
+            "https://github.com/google/go-containerregistry/releases/download/v$CRANE_VERSION/go-containerregistry_Linux_$crane_arch.tar.gz"
+          echo "$crane_sha256  $RUNNER_TEMP/crane.tar.gz" | sha256sum -c --quiet -
+          tar -xzf "$RUNNER_TEMP/crane.tar.gz" -C "$dir" crane
+
+          download_release_asset "$RUNNER_TEMP/flux.tar.gz" \
+            "https://github.com/fluxcd/flux2/releases/download/v$FLUX_VERSION/flux_${FLUX_VERSION}_linux_$arch.tar.gz"
+          echo "$flux_sha256  $RUNNER_TEMP/flux.tar.gz" | sha256sum -c --quiet -
+          tar -xzf "$RUNNER_TEMP/flux.tar.gz" -C "$dir" flux
+
+          download_release_asset "$dir/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/v$COSIGN_VERSION/cosign-linux-$arch"
+          echo "$cosign_sha256  $dir/cosign" | sha256sum -c --quiet -
+          chmod 755 "$dir/cosign"
+
+          echo "$dir" >> "$GITHUB_PATH"
+
+      # The site alone, so the bundle's URLs are relative to the site, and a
+      # page reached through its prefix finds its results under the same one.
+      - name: Index the site with Pagefind
+        working-directory: ${{ inputs.directory }}
+        env:
+          SITE_PATH: ${{ inputs.site-path }}
+        run: |
+          if [ ! -f "$SITE_PATH/index.html" ]; then
+            echo "::error::$SITE_PATH holds no index.html, so site-path and the build's output directory differ"
+            exit 1
+          fi
+          pagefind_extended --site "$SITE_PATH"
+
+      # The layer's files carry the commit's time and no owner, in name order,
+      # so the same site builds the same layer. Caddy's ETag is the file's
+      # time and size, so each release's time also tells a browser that a page
+      # of the same size changed.
+      #
+      # /health answers the probes. Material's hashed bundles keep for a year,
+      # and everything else is revalidated on each load, because a page names
+      # its unhashed scripts by a fixed path. A path with no file gets the
+      # site's 404.html where it has one.
+      - name: Lay out the site and its Caddyfile as one layer
+        working-directory: ${{ inputs.directory }}
+        env:
+          SITE_PATH: ${{ inputs.site-path }}
+          PREFIX: ${{ inputs.prefix }}
+          CONTENT_SECURITY_POLICY: ${{ inputs.content-security-policy }}
+        run: |
+          layer="$RUNNER_TEMP/static-site-release-layer"
+          rm -rf "$layer"
+          mkdir -p "$layer/root/srv/site${PREFIX%/}" "$layer/root/etc/caddy"
+          cp -R "$SITE_PATH/." "$layer/root/srv/site${PREFIX%/}/"
+          cat > "$layer/root/etc/caddy/Caddyfile" << CADDYFILE
+          {
+          	admin off
+          	persist_config off
+          	auto_https off
+          }
+
+          :8080 {
+          	log {
+          		output stdout
+          		format json
+          	}
+          	encode zstd gzip
+
+          	header {
+          		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+          		X-Content-Type-Options "nosniff"
+          		X-Frame-Options "DENY"
+          		Referrer-Policy "strict-origin-when-cross-origin"
+          		Permissions-Policy "interest-cohort=(), geolocation=(), microphone=(), camera=()"
+          		Content-Security-Policy "$CONTENT_SECURITY_POLICY"
+          		-Server
+          	}
+
+          	handle /health {
+          		respond "ok" 200
+          	}
+
+          	handle {
+          		root * /srv/site
+          		@hashed path_regexp \.[0-9a-f]{8,}\.min\.(js|css)\$
+          		@unhashed not path_regexp \.[0-9a-f]{8,}\.min\.(js|css)\$
+          		header @hashed Cache-Control "public, max-age=31536000, immutable"
+          		header @unhashed Cache-Control "no-cache"
+          		file_server
+          	}
+
+          	handle_errors 404 {
+          		root * /srv/site
+          		rewrite * ${PREFIX}404.html
+          		file_server
+          	}
+          }
+          CADDYFILE
+          committed=$(git log -1 --format=%ct HEAD)
+          tar --sort=name --mtime="@$committed" --owner=0 --group=0 --numeric-owner \
+            --mode='u+rwX,go+rX,go-w' --format=pax --pax-option=delete=atime,delete=ctime \
+            -cf "$layer/layer.tar" -C "$layer/root" .
+          echo "The layer holds $(tar -tf "$layer/layer.tar" | grep -c -v '/$') files in a $(du -h "$layer/layer.tar" | cut -f1) tar"
+
+      # GitHub refuses GITHUB_TOKEN a tag at a commit whose workflow files
+      # differ from the branch's, because the token holds no workflows
+      # permission. Where a push since changed one, the newer run releases
+      # these commits instead, and so does it where this commit is off the
+      # branch.
+      #
+      # A version tag past this commit is a newer push's, and that release
+      # holds these commits already. A tag at this commit is an earlier
+      # attempt's, so this run finishes it.
+      - name: Leave the release to a newer push where this commit cannot take it
+        id: tip
+        env:
+          BRANCH: ${{ steps.plan.outputs.branch }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          origin() { git -c "http.extraheader=AUTHORIZATION: basic $auth" "$@"; }
+
+          stream="${TAG_PREFIX}v[0-9]*.[0-9]*.[0-9]*"
+          tip=$(origin ls-remote origin "refs/heads/$BRANCH")
+          tip=${tip%%[[:space:]]*}
+          if [ -z "$tip" ]; then
+            echo "::error::origin has no $BRANCH to release from"
+            exit 1
+          fi
+          [ "$tip" != "$GITHUB_SHA" ] || exit 0
+          origin fetch --quiet --tags origin "$tip"
+          [ -z "$(git tag --points-at "$GITHUB_SHA" --list "$stream")" ] || exit 0
+          newer=$(git tag --contains "$GITHUB_SHA" --merged "$tip" --sort=version:refname --list "$stream" | sed -n 1p)
+          if [ -n "$newer" ]; then
+            why="and $newer already holds these commits"
+          elif git merge-base --is-ancestor "$GITHUB_SHA" "$tip" &&
+            git diff --quiet "$GITHUB_SHA" "$tip" -- .github/workflows; then
+            echo "::notice::$BRANCH is at $tip, past $GITHUB_SHA, with the same workflow files, so this run releases its own commit"
+            exit 0
+          else
+            why="and a workflow file changed since or this commit is off the branch, so the run for a later push releases these commits"
+          fi
+          echo "::notice::$BRANCH is at $tip, past $GITHUB_SHA, $why"
+          echo "superseded=true" >> "$GITHUB_OUTPUT"
+
+      # crane, flux and cosign each read the login from this file, so no login
+      # call sends the token anywhere first.
+      - name: Log in to ghcr.io with the job's token
+        if: steps.tip.outputs.superseded != 'true' && steps.plan.outputs.login == 'github'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          config="$DOCKER_CONFIG/config.json"
+          AUTH=$auth jq '.auths["ghcr.io"].auth = env.AUTH' "$config" > "$config.new"
+          mv "$config.new" "$config"
+
+      # The login is this repository's release/with-openbao-login, a copy of
+      # the one script every job logs in to OpenBao through. It is read at the
+      # commit this workflow runs from, into the job's temporary directory.
+      - name: Fetch the OpenBao login at this workflow's commit
+        if: steps.tip.outputs.superseded != 'true' && (steps.plan.outputs.login == 'openbao' || inputs.signing-key != '')
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ -z "$WORKFLOW_REPOSITORY" ] || [ -z "$WORKFLOW_SHA" ]; then
+            echo "::error::the job context names no workflow repository or commit, so there is no login script to fetch"
+            exit 1
+          fi
+          curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 -o "$RUNNER_TEMP/with-openbao-login" \
+            "https://raw.githubusercontent.com/$WORKFLOW_REPOSITORY/$WORKFLOW_SHA/release/with-openbao-login"
+          chmod 700 "$RUNNER_TEMP/with-openbao-login"
+
+      # One login as the caller's role reads the registry password, masks it,
+      # and revokes its token when the writer ends. BAO_ADDR comes from the
+      # runner's environment, and BAO_CACERT too where the system trust lacks
+      # OpenBao's CA. The writer reads the password from its environment, so
+      # it reaches no argv.
+      - name: Log in to the registry with a password from OpenBao
+        if: steps.tip.outputs.superseded != 'true' && steps.plan.outputs.login == 'openbao'
+        env:
+          OPENBAO_ROLE: ${{ inputs.openbao-role }}
+          REGISTRY: ${{ inputs.registry }}
+          REGISTRY_USERNAME: ${{ inputs.registry-username }}
+          REGISTRY_PASSWORD_LOCATION: ${{ inputs.openbao-registry-password }}
+        run: |
+          write_login=$(
+            cat << 'WRITER'
+          set -euo pipefail
+          umask 077
+          auth=$(printf '%s:%s' "$REGISTRY_USERNAME" "$REGISTRY_PASSWORD" | base64 -w0)
+          printf '::add-mask::%s\n' "$auth"
+          config="$DOCKER_CONFIG/config.json"
+          AUTH=$auth jq '.auths[env.REGISTRY].auth = env.AUTH' "$config" > "$config.new"
+          mv "$config.new" "$config"
+          echo "Logged in to $REGISTRY as $REGISTRY_USERNAME"
+          WRITER
+          )
+          "$RUNNER_TEMP/with-openbao-login" --role "$OPENBAO_ROLE" \
+            --secret "REGISTRY_PASSWORD=$REGISTRY_PASSWORD_LOCATION" -- bash -c "$write_login"
+
+      # A re-run reads what an earlier attempt left under the version, so it
+      # pushes nothing twice. A registry that grants only create on the
+      # manifests refuses a second push even of the same bytes. state is new
+      # where nothing is there, pushed where unsigned-<version> is, and tagged
+      # where <version> is. Each tag must carry this commit's revision, which
+      # flux push writes as <version>@sha1:<commit>. A rewritten release branch
+      # counts a version that another commit took, and the run stops there.
+      - name: Read what an earlier attempt pushed under the version
+        id: published
+        if: steps.tip.outputs.superseded != 'true'
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}
+          MANIFESTS: ${{ steps.plan.outputs.manifests }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PLAIN_HTTP: ${{ inputs.plain-http }}
+        run: |
+          insecure=()
+          [ "$PLAIN_HTTP" != true ] || insecure=(--insecure)
+          # A registry answers a missing tag with MANIFEST_UNKNOWN, and a missing
+          # repository with NAME_UNKNOWN or a bare 404.
+          missing='MANIFEST_UNKNOWN|NAME_UNKNOWN|status code 404'
+          for tag in "$VERSION" "unsigned-$VERSION"; do
+            if digest=$(crane "${insecure[@]}" digest "$MANIFESTS:$tag" 2> "$RUNNER_TEMP/published.err"); then
+              revision=$(crane "${insecure[@]}" manifest "$MANIFESTS@$digest" |
+                jq -r '.annotations["org.opencontainers.image.revision"] // ""')
+              if [ "$revision" != "$VERSION@sha1:$GITHUB_SHA" ]; then
+                echo "::error::$MANIFESTS:$tag holds revision '$revision', not $GITHUB_SHA, and a published version is never replaced"
+                exit 1
+              fi
+              image=$(crane "${insecure[@]}" digest "$IMAGE:$VERSION") || {
+                echo "::error::$MANIFESTS:$tag is there and $IMAGE:$VERSION is not, though the image is pushed first"
+                exit 1
+              }
+              state=pushed
+              [ "$tag" != "$VERSION" ] || state=tagged
+              {
+                echo "state=$state"
+                echo "image=$IMAGE@$image"
+                echo "manifests=$MANIFESTS@$digest"
+              } >> "$GITHUB_OUTPUT"
+              echo "An earlier attempt left $MANIFESTS:$tag at $digest, so this run pushes nothing"
+              exit 0
+            elif ! grep -Eq "$missing" "$RUNNER_TEMP/published.err"; then
+              cat "$RUNNER_TEMP/published.err" >&2
+              echo "::error::reading $MANIFESTS:$tag failed, so whether an earlier attempt pushed it is unknown"
+              exit 1
+            fi
+          done
+          echo "state=new" >> "$GITHUB_OUTPUT"
+          echo "No attempt pushed $MANIFESTS:$VERSION or its unsigned tag yet"
+
+      # Only a run that finds nothing under the version pushes. Its version tag
+      # moves only over an image whose manifests never went out.
+      - name: Push the image
+        id: image
+        if: steps.published.outputs.state == 'new'
+        env:
+          CADDY_IMAGE: docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+          PLATFORM: ${{ inputs.platform }}
+          IMAGE: ${{ steps.plan.outputs.image }}
+          NAME: ${{ steps.plan.outputs.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          RUN_AS_USER: ${{ inputs.run-as-user }}
+          PLAIN_HTTP: ${{ inputs.plain-http }}
+        run: |
+          insecure=()
+          [ "$PLAIN_HTTP" != true ] || insecure=(--insecure)
+          created=$(git log -1 --format=%cI HEAD)
+          pushed=$(crane --platform "$PLATFORM" "${insecure[@]}" mutate "$CADDY_IMAGE" \
+            --append "$RUNNER_TEMP/static-site-release-layer/layer.tar" \
+            --user "$RUN_AS_USER:$RUN_AS_USER" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.created=$created" \
+            --label "org.opencontainers.image.title=$NAME" \
+            --label "org.opencontainers.image.description=The $NAME site, served by Caddy" \
+            --tag "$IMAGE:$VERSION")
+          if [[ ! $pushed =~ ^"$IMAGE"@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::crane named '$pushed' for the pushed image, where $IMAGE@sha256:<digest> was expected"
+            exit 1
+          fi
+          echo "image=$pushed" >> "$GITHUB_OUTPUT"
+          echo "Image \`$IMAGE:$VERSION\` as \`$pushed\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # Pushed as manifests:unsigned-<version>, a tag that is no semver
+      # version. --reproducible stamps no build time, so the digest follows
+      # the contents. The source and revision travel in the artifact, and Flux
+      # reports them beside what it applied.
+      - name: Push the manifests
+        id: manifests
+        if: steps.published.outputs.state == 'new'
+        env:
+          MANIFESTS: ${{ steps.plan.outputs.manifests }}
+          IMAGE: ${{ steps.image.outputs.image }}
+          NAME: ${{ steps.plan.outputs.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          RUN_AS_USER: ${{ inputs.run-as-user }}
+          IMAGE_PULL_SECRET: ${{ inputs.image-pull-secret }}
+          PLAIN_HTTP: ${{ inputs.plain-http }}
+        run: |
+          work="$RUNNER_TEMP/static-site-release-manifests"
+          rm -rf "$work"
+          mkdir -p "$work"
+          pull_secret=''
+          if [ -n "$IMAGE_PULL_SECRET" ]; then
+            pull_secret=$'\n'"      imagePullSecrets:"$'\n'"        - name: $IMAGE_PULL_SECRET"
+          fi
+          cat > "$work/kustomization.yaml" << YAML
+          apiVersion: kustomize.config.k8s.io/v1beta1
+          kind: Kustomization
+          resources:
+            - service.yaml
+            - deployment.yaml
+          YAML
+          cat > "$work/service.yaml" << YAML
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: $NAME
+            labels:
+              app.kubernetes.io/name: $NAME
+              app.kubernetes.io/component: web
+          spec:
+            selector:
+              app.kubernetes.io/name: $NAME
+            ports:
+              - name: http
+                port: 8080
+                targetPort: http
+          YAML
+          cat > "$work/deployment.yaml" << YAML
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: $NAME
+            labels:
+              app.kubernetes.io/name: $NAME
+              app.kubernetes.io/component: web
+              app.kubernetes.io/version: "$VERSION"
+          spec:
+            replicas: 1
+            revisionHistoryLimit: 3
+            selector:
+              matchLabels:
+                app.kubernetes.io/name: $NAME
+            strategy:
+              type: RollingUpdate
+              rollingUpdate:
+                maxSurge: 1
+                maxUnavailable: 0
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: $NAME
+                  app.kubernetes.io/component: web
+              spec:
+                automountServiceAccountToken: false
+                enableServiceLinks: false$pull_secret
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: $RUN_AS_USER
+                  runAsGroup: $RUN_AS_USER
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: web
+                    image: $IMAGE
+                    ports:
+                      - name: http
+                        containerPort: 8080
+                    lifecycle:
+                      preStop:
+                        sleep:
+                          seconds: 5
+                    readinessProbe:
+                      httpGet:
+                        path: /health
+                        port: http
+                      periodSeconds: 5
+                    livenessProbe:
+                      httpGet:
+                        path: /health
+                        port: http
+                      periodSeconds: 20
+                    resources:
+                      requests:
+                        cpu: 10m
+                        memory: 64Mi
+                      limits:
+                        memory: 64Mi
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: [ALL]
+                    volumeMounts:
+                      - name: caddy-data
+                        mountPath: /data
+                      - name: caddy-config
+                        mountPath: /config
+                volumes:
+                  - name: caddy-data
+                    emptyDir:
+                      sizeLimit: 16Mi
+                  - name: caddy-config
+                    emptyDir:
+                      sizeLimit: 16Mi
+          YAML
+
+          insecure=()
+          [ "$PLAIN_HTTP" != true ] || insecure=(--insecure-registry)
+          pushed=$(flux push artifact "oci://$MANIFESTS:unsigned-$VERSION" --path="$work" \
+            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --revision="$VERSION@sha1:$GITHUB_SHA" \
+            "${insecure[@]}" --reproducible --output=json | jq -r .digest)
+          if [[ ! $pushed =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::flux push named '$pushed' for $MANIFESTS:unsigned-$VERSION, and a version published with other bytes is refused"
+            exit 1
+          fi
+          echo "manifests=$MANIFESTS@$pushed" >> "$GITHUB_OUTPUT"
+          echo "Manifests \`$MANIFESTS:unsigned-$VERSION\` as \`$MANIFESTS@$pushed\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # A login of its own, so the token it signs with was minted just before.
+      # The signing config names no services, so no entry goes to Rekor, which
+      # is public. cosign refuses --tlog-upload=false whenever a signing config
+      # is in play. The summary prints the key's public half, which a Flux
+      # source verifies against. A signature that already verifies is an
+      # earlier attempt's, and a second would rewrite its tag, which a
+      # registry granting only create refuses.
+      - name: Sign the manifests with the transit key
+        if: >-
+          (steps.published.outputs.state == 'new' || steps.published.outputs.state == 'pushed') &&
+          inputs.signing-key != ''
+        env:
+          OPENBAO_ROLE: ${{ inputs.openbao-role }}
+          SIGNING_KEY: ${{ inputs.signing-key }}
+          ARTIFACT: ${{ steps.manifests.outputs.manifests || steps.published.outputs.manifests }}
+          PLAIN_HTTP: ${{ inputs.plain-http }}
+        run: |
+          sign=$(
+            cat << 'SIGNER'
+          set -euo pipefail
+          key="hashivault://$SIGNING_KEY"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          insecure=()
+          [ "$PLAIN_HTTP" != true ] || insecure=(--allow-http-registry --allow-insecure-registry)
+          cosign public-key --key "$key" > "$work/key.pub"
+          if cosign verify --key "$work/key.pub" --insecure-ignore-tlog "${insecure[@]}" "$ARTIFACT" > /dev/null 2>&1; then
+            echo "$ARTIFACT already carries a signature by $SIGNING_KEY"
+          else
+            cosign signing-config create --out "$work/signing-config.json"
+            cosign sign --key "$key" --signing-config "$work/signing-config.json" "${insecure[@]}" --yes "$ARTIFACT"
+            cosign verify --key "$work/key.pub" --insecure-ignore-tlog "${insecure[@]}" "$ARTIFACT" > /dev/null
+          fi
+          {
+            echo "Signed \`$ARTIFACT\` with OpenBao transit key \`$SIGNING_KEY\`, and verified it against its public half:"
+            echo '```'
+            cat "$work/key.pub"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          SIGNER
+          )
+          "$RUNNER_TEMP/with-openbao-login" --role "$OPENBAO_ROLE" -- bash -c "$sign"
+
+      # The certificate names this workflow at the ref the caller pinned, and
+      # carries the caller's repository, which the verify checks too.
+      - name: Sign the manifests keylessly
+        if: >-
+          (steps.published.outputs.state == 'new' || steps.published.outputs.state == 'pushed') &&
+          inputs.signing-key == ''
+        env:
+          ARTIFACT: ${{ steps.manifests.outputs.manifests || steps.published.outputs.manifests }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          PLAIN_HTTP: ${{ inputs.plain-http }}
+        run: |
+          insecure=()
+          [ "$PLAIN_HTTP" != true ] || insecure=(--allow-http-registry --allow-insecure-registry)
+          identity="^${GITHUB_SERVER_URL//./\\.}/${WORKFLOW_REPOSITORY//./\\.}/\\.github/workflows/static-site-release\\.yml@"
+          verify=(cosign verify --certificate-identity-regexp "$identity"
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" "${insecure[@]}" "$ARTIFACT")
+          if "${verify[@]}" > /dev/null 2>&1; then
+            echo "$ARTIFACT already carries this workflow's signature"
+          else
+            cosign sign "${insecure[@]}" --yes "$ARTIFACT"
+            "${verify[@]}" > /dev/null
+          fi
+          echo "Signed \`$ARTIFACT\` keylessly, as a workflow matching \`$identity\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # A signature belongs to the digest, so the version tag added here on the
+      # signed digest points at an artifact that already verifies. crane tags
+      # it, because flux tag artifact takes no flag for a plain-HTTP registry.
+      #
+      # crane sends its PUT even where the tag already names the digest, which
+      # a registry granting only create refuses. So a re-run reads the tag
+      # first, and only "manifest unknown" tags.
+      - name: Tag the signed manifests with the version
+        if: steps.published.outputs.state == 'new' || steps.published.outputs.state == 'pushed'
+        env:
+          MANIFESTS: ${{ steps.manifests.outputs.manifests || steps.published.outputs.manifests }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PLAIN_HTTP: ${{ inputs.plain-http }}
+        run: |
+          insecure=()
+          [ "$PLAIN_HTTP" != true ] || insecure=(--insecure)
+          repository=${MANIFESTS%@*}
+          if tagged=$(crane "${insecure[@]}" digest "$repository:$VERSION" 2> "$RUNNER_TEMP/tagged.err"); then
+            if [ "$tagged" != "${MANIFESTS##*@}" ]; then
+              echo "::error::$repository:$VERSION already names $tagged, and a published version is never replaced"
+              exit 1
+            fi
+            echo "$repository:$VERSION already names ${MANIFESTS##*@}"
+          elif grep -q MANIFEST_UNKNOWN "$RUNNER_TEMP/tagged.err"; then
+            crane "${insecure[@]}" tag "$MANIFESTS" "$VERSION"
+          else
+            cat "$RUNNER_TEMP/tagged.err" >&2
+            echo "::error::reading $repository:$VERSION failed, so it is not tagged"
+            exit 1
+          fi
+          echo "Manifests tagged \`$repository:$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # A lightweight tag through the API. A tag already at this commit is an
+      # earlier attempt's, and one at any other commit is refused.
+      - name: Tag the commit with the version
+        if: steps.tip.outputs.superseded != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git"
+          auth=(-H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json')
+          body=$(jq -n --arg ref "refs/tags/$TAG" --arg sha "$GITHUB_SHA" '{ref: $ref, sha: $sha}')
+          status=$(curl -sS -o "$RUNNER_TEMP/tag.json" -w '%{http_code}' -X POST "${auth[@]}" "$api/refs" -d "$body")
+          case "$status" in
+            201) echo "Tagged $GITHUB_SHA as $TAG" ;;
+            422)
+              at=$(curl -fsS "${auth[@]}" "$api/ref/tags/$TAG" | jq -r .object.sha)
+              if [ "$at" != "$GITHUB_SHA" ]; then
+                echo "::error::$TAG already names $at, not $GITHUB_SHA"
+                exit 1
+              fi
+              echo "$TAG already names $GITHUB_SHA"
+              ;;
+            *)
+              echo "::error::GitHub answered $status to tagging $GITHUB_SHA as $TAG: $(cat "$RUNNER_TEMP/tag.json")"
+              exit 1
+              ;;
+          esac
+
+      - name: Say what the release did
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          SUPERSEDED: ${{ steps.tip.outputs.superseded }}
+        run: |
+          outcome="published $TAG"
+          if [ "$SUPERSEDED" = true ]; then
+            outcome="left to a newer push"
+          fi
+          echo "release-outcome: $outcome"
+          echo "::notice::release-outcome: $outcome"
